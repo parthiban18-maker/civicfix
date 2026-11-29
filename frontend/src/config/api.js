@@ -1,5 +1,8 @@
-const rawApiBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-export const API_BASE = rawApiBase.replace(/\/+$/, '');
+let rawApiBase = (import.meta.env.VITE_API_URL || 'http://localhost:5000/api').trim().replace(/\/+$/, '');
+if (!rawApiBase.endsWith('/api')) {
+  rawApiBase = `${rawApiBase}/api`;
+}
+export const API_BASE = rawApiBase;
 export const ASSET_BASE = API_BASE.replace(/\/api$/i, '');
 
 const SAFE_RELATIVE_MEDIA_REGEX = /^\/uploads\/[a-zA-Z0-9._-]+$/;

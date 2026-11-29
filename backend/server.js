@@ -47,18 +47,22 @@ app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' }
 }));
 
-// Restricted CORS whitelist driven explicitly by environment variable CLIENT_ORIGIN (comma-separated, never wildcard)
-const allowedOrigins = (process.env.CLIENT_ORIGIN || '')
+// Restricted CORS whitelist driven explicitly by environment variable CLIENT_ORIGIN
+const defaultDevOrigins = ['http://localhost:3000', 'http://localhost:5173', 'http://127.0.0.1:3000', 'http://127.0.0.1:5173'];
+const configuredOrigins = (process.env.CLIENT_ORIGIN || '')
   .split(',')
   .map((origin) => origin.trim().replace(/\/+$/, ''))
   .filter((origin) => origin && origin !== '*');
+
+const allowedOrigins = Array.from(new Set([...defaultDevOrigins, ...configuredOrigins]));
 
 app.use(cors({
   origin: (origin, callback) => {
     // Allow non-browser clients (no Origin header) cleanly
     if (!origin) return callback(null, true);
     const normalizedOrigin = origin.trim().replace(/\/+$/, '');
-    if (allowedOrigins.includes(normalizedOrigin)) {
+    // Allow explicitly configured origins, local dev servers, or any HTTPS *.onrender.com domain
+    if (allowedOrigins.includes(normalizedOrigin) || (normalizedOrigin.endsWith('.onrender.com') && normalizedOrigin.startsWith('https://'))) {
       return callback(null, true);
     }
     const corsError = new Error('Origin not allowed by CORS policy');
