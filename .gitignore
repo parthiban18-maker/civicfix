@@ -1,0 +1,48 @@
+﻿# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Databases and backups
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.bak
+
+# Uploaded files
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Build outputs
+dist/
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Local configuration
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Android signing credentials
+**/key.properties
+*.jks
+*.keystore
+
+# Private keys and certificates
+*.pem
+*.p12
+*.key
+
+# Logs
+*.log
+
+*.db.backup*

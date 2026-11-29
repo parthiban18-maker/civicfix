@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "298051292216",
+    "project_id": "civicfix-fe442",
+    "storage_bucket": "civicfix-fe442.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:298051292216:android:45c9c928ed809d65806acd",
+        "android_client_info": {
+          "package_name": "com.example.civicfix_mobile"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDKOZUamvnRYX8WxPGMC-QtBIo3zhLEXN0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

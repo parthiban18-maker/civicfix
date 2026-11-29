@@ -1,0 +1,21 @@
+{
+  "name": "civicfix-system",
+  "version": "2.0.0",
+  "description": "CivicFix Smart Municipal Infrastructure & Unified Workforce Management Platform",
+  "private": true,
+  "scripts": {
+    "dev": "node -e \"const { spawn } = require('child_process'); spawn('node', ['server.js'], { cwd: 'backend', stdio: 'inherit', shell: true }); spawn('npm', ['run', 'dev'], { cwd: 'frontend', stdio: 'inherit', shell: true });\"",
+    "start": "cd backend && node server.js",
+    "backend": "cd backend && node server.js",
+    "frontend": "cd frontend && npm run dev",
+    "build": "cd frontend && npm run build",
+    "test:unified": "cd backend && node test_unified_admin_master.js"
+  },
+  "keywords": [
+    "civicfix",
+    "smart-city",
+    "complaint-management",
+    "unified-admin"
+  ],
+  "author": "CivicFix Team"
+}
