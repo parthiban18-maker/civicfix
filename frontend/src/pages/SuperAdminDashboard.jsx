@@ -1143,8 +1143,10 @@ export default function SuperAdminDashboard() {
                     <option value="Under Review">Under Review</option>
                     <option value="Assigned">Assigned</option>
                     <option value="In Progress">In Progress</option>
+                    <option value="Blocked">Blocked / On Hold</option>
                     <option value="Awaiting Verification">Awaiting Verification</option>
                     <option value="Resolved">Resolved</option>
+                    <option value="Cancelled">Cancelled</option>
                     <option value="Rejected">Rejected</option>
                   </select>
                 </div>
@@ -1252,11 +1254,11 @@ export default function SuperAdminDashboard() {
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-mutedtext">
                       <th className="py-3.5 px-3">ID</th>
-                      <th className="py-3.5 px-4">Title & Location</th>
+                      <th className="py-3.5 px-4 min-w-[220px] max-w-[320px]">Title & Location</th>
                       <th className="py-3.5 px-3">Category</th>
                       <th className="py-3.5 px-3">Department</th>
                       <th className="py-3.5 px-3">Priority</th>
-                      <th className="py-3.5 px-3">Status</th>
+                      <th className="py-3.5 px-3 min-w-[120px] whitespace-nowrap">Status</th>
                       <th className="py-3.5 px-3">Assigned Worker</th>
                       <th className="py-3.5 px-3">Submitted (IST)</th>
                       <th className="py-3.5 px-3">Deadline (IST)</th>
@@ -1266,7 +1268,7 @@ export default function SuperAdminDashboard() {
                   <tbody className="divide-y divide-slate-100 bg-white">
                     {allComplaints.map((c) => (
                       <tr key={c.id} className="hover:bg-blue-50/40 transition-colors">
-                        <td className="py-3.5 px-3">
+                        <td className="py-3.5 px-3 align-top">
                           <button
                             onClick={() => openComplaintDetails(c.id)}
                             className="font-mono font-bold text-civicblue hover:underline text-xs flex items-center gap-1"
@@ -1274,23 +1276,37 @@ export default function SuperAdminDashboard() {
                             <span>{c.complaint_code}</span>
                           </button>
                         </td>
-                        <td className="py-3.5 px-4">
-                          <div className="font-bold text-deepnavy text-xs">{c.title}</div>
-                          <div className="text-[11px] text-mutedtext flex items-center gap-1 mt-0.5">
-                            <span>📍</span>
-                            <span className="truncate max-w-[180px]">{c.location}</span>
+                        <td className="py-3.5 px-4 min-w-[220px] max-w-[320px] align-top">
+                          <div className="font-bold text-deepnavy text-xs leading-snug">{c.title}</div>
+                          <div className="text-[11px] text-mutedtext flex items-start gap-1 mt-0.5">
+                            <span className="shrink-0 text-xs mt-0.5">📍</span>
+                            <span className="leading-relaxed break-words">{c.location}</span>
+                            <a
+                              href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                                (c.latitude && c.longitude)
+                                  ? `${c.location || ''} ${c.latitude},${c.longitude}`.trim()
+                                  : (c.location || '')
+                              )}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-civicblue hover:text-blue-700 ml-1 inline-flex items-center shrink-0 mt-0.5"
+                              title="Open in Google Maps"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span className="text-[10px]">🗺️ ↗</span>
+                            </a>
                           </div>
                         </td>
-                        <td className="py-3.5 px-3 text-xs font-medium text-slate-700">
+                        <td className="py-3.5 px-3 text-xs font-medium text-slate-700 align-top">
                           {c.category}
                         </td>
-                        <td className="py-3.5 px-3">
+                        <td className="py-3.5 px-3 align-top">
                           <span className="inline-block text-[11px] font-bold text-deepnavy bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
                             {c.department_name || 'Unassigned'}
                           </span>
                         </td>
-                        <td className="py-3.5 px-3">
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        <td className="py-3.5 px-3 align-top">
+                          <span className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded-full ${
                             c.priority === 'Critical' ? 'bg-red-100 text-red-800 border border-red-200' :
                             c.priority === 'High' ? 'bg-orange-100 text-orange-800' :
                             c.priority === 'Medium' ? 'bg-amber-100 text-amber-800' :
@@ -1299,19 +1315,26 @@ export default function SuperAdminDashboard() {
                             {c.priority || 'Medium'}
                           </span>
                         </td>
-                        <td className="py-3.5 px-3">
+                        <td className="py-3.5 px-3 min-w-[120px] whitespace-nowrap align-top">
                           <span className={`text-[10px] font-bold px-2.5 py-1 rounded-full whitespace-nowrap ${
                             c.status === 'Resolved' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
                             c.status === 'In Progress' ? 'bg-amber-100 text-amber-800 border border-amber-200 animate-pulse' :
+                            c.status === 'Blocked' ? 'bg-red-100 text-red-800 border border-red-300 font-bold' :
+                            c.status === 'Cancelled' ? 'bg-slate-100 text-slate-700 border border-slate-300' :
                             c.status === 'Awaiting Verification' ? 'bg-purple-100 text-purple-800 border border-purple-200' :
                             c.status === 'Assigned' ? 'bg-indigo-100 text-indigo-800' :
                             c.status === 'Under Review' ? 'bg-blue-100 text-blue-800' :
                             'bg-slate-100 text-slate-700'
                           }`}>
-                            {c.status}
+                            {c.status === 'Blocked' ? '⛔ Blocked' : c.status === 'Cancelled' ? '🚫 Cancelled' : c.status}
                           </span>
+                          {c.status === 'Blocked' && c.blocked_reason && (
+                            <span className="block text-[10px] text-red-600 font-medium mt-0.5 max-w-[130px] truncate" title={c.blocked_reason}>
+                              {c.blocked_reason}
+                            </span>
+                          )}
                         </td>
-                        <td className="py-3.5 px-3 text-xs">
+                        <td className="py-3.5 px-3 text-xs align-top">
                           {c.worker_name ? (
                             <span className="font-medium text-slate-800">{c.worker_name}</span>
                           ) : (
@@ -1320,10 +1343,10 @@ export default function SuperAdminDashboard() {
                             </span>
                           )}
                         </td>
-                        <td className="py-3.5 px-3 text-xs text-slate-600 whitespace-nowrap">
+                        <td className="py-3.5 px-3 text-xs text-slate-600 whitespace-nowrap align-top">
                           {c.formatted_submitted}
                         </td>
-                        <td className="py-3.5 px-3 text-xs whitespace-nowrap">
+                        <td className="py-3.5 px-3 text-xs whitespace-nowrap align-top">
                           {c.formatted_deadline ? (
                             <div>
                               <div className={c.is_overdue ? 'text-red-600 font-bold' : 'text-slate-700 font-medium'}>
@@ -1339,7 +1362,7 @@ export default function SuperAdminDashboard() {
                             <span className="text-slate-400 italic">Not set</span>
                           )}
                         </td>
-                        <td className="py-3.5 px-3 text-right">
+                        <td className="py-3.5 px-3 text-right align-top">
                           <button
                             onClick={() => openComplaintDetails(c.id)}
                             className="px-2.5 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-civicblue font-bold text-xs transition-colors"
@@ -2803,8 +2826,23 @@ export default function SuperAdminDashboard() {
                   </span>
                 </div>
                 <h3 className="text-lg font-bold">{selectedComplaintDetails.title}</h3>
-                <p className="text-xs text-slate-300 flex items-center gap-1 mt-0.5">
+                <p className="text-xs text-slate-300 flex items-center gap-1.5 mt-0.5 flex-wrap">
                   <span>📍 {selectedComplaintDetails.location}</span>
+                  <a
+                    href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                      (selectedComplaintDetails.latitude && selectedComplaintDetails.longitude)
+                        ? `${selectedComplaintDetails.location || ''} ${selectedComplaintDetails.latitude},${selectedComplaintDetails.longitude}`.trim()
+                        : (selectedComplaintDetails.location || '')
+                    )}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ml-1 px-2.5 py-0.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-400/30 text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
+                    title="Open location on Google Maps"
+                  >
+                    <span>🗺️</span>
+                    <span>View on Google Maps</span>
+                    <span className="text-[10px]">↗</span>
+                  </a>
                   <span>• Priority: <strong>{selectedComplaintDetails.priority || 'Medium'}</strong></span>
                 </p>
               </div>
@@ -2829,18 +2867,75 @@ export default function SuperAdminDashboard() {
               {/* Photo & Basic Info */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="md:col-span-1">
-                  <div className="font-bold text-deepnavy uppercase tracking-wider text-[10px] mb-1">Incident Evidence</div>
-                  {resolveMediaUrl(selectedComplaintDetails.photo_url) ? (
-                    <img
-                      src={resolveMediaUrl(selectedComplaintDetails.photo_url)}
-                      alt="Incident photo"
-                      className="w-full h-44 object-cover rounded-2xl border border-slate-200 shadow-xs"
-                    />
-                  ) : (
-                    <div className="w-full h-44 rounded-2xl bg-slate-100 border border-dashed border-slate-300 flex items-center justify-center text-slate-400">
-                      No Photo Attached
-                    </div>
-                  )}
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-bold text-deepnavy uppercase tracking-wider text-[10px]">Incident Evidence</span>
+                    {Array.isArray(selectedComplaintDetails.photo_urls) && selectedComplaintDetails.photo_urls.length > 0 && (
+                      <span className="text-[10px] bg-teal-50 text-teal-700 font-bold px-1.5 py-0.5 rounded border border-teal-200">
+                        {selectedComplaintDetails.photo_urls.length} photo{selectedComplaintDetails.photo_urls.length > 1 ? 's' : ''}
+                      </span>
+                    )}
+                  </div>
+                  {(() => {
+                    const photos = Array.isArray(selectedComplaintDetails.photo_urls) && selectedComplaintDetails.photo_urls.length > 0
+                      ? selectedComplaintDetails.photo_urls
+                      : (selectedComplaintDetails.photo_url ? [selectedComplaintDetails.photo_url] : []);
+                    if (photos.length === 0) {
+                      return (
+                        <div className="w-full h-44 rounded-2xl bg-slate-100 border border-dashed border-slate-300 flex items-center justify-center text-slate-400">
+                          No Photo Attached
+                        </div>
+                      );
+                    }
+                    if (photos.length === 1) {
+                      return (
+                        <div className="relative group">
+                          <img
+                            src={resolveMediaUrl(photos[0])}
+                            alt="Incident evidence photo"
+                            className="w-full h-44 object-cover rounded-2xl border border-slate-200 shadow-xs"
+                          />
+                          <a
+                            href={resolveMediaUrl(photos[0])}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="absolute bottom-2 right-2 bg-black/70 hover:bg-black/90 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1"
+                          >
+                            <span>Full View ↗</span>
+                          </a>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="grid grid-cols-2 gap-2">
+                        {photos.map((p, idx) => {
+                          const resolved = resolveMediaUrl(p);
+                          if (!resolved) return null;
+                          return (
+                            <a
+                              key={idx}
+                              href={resolved}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="group relative rounded-xl overflow-hidden border border-slate-200 aspect-video bg-slate-100 hover:shadow-md transition-all block cursor-pointer"
+                              title={`Photo #${idx + 1} - Click to view full image in new tab`}
+                            >
+                              <img
+                                src={resolved}
+                                alt={`Evidence ${idx + 1}`}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                              />
+                              <span className="absolute bottom-1 left-1 bg-black/60 text-white text-[9px] font-bold px-1.5 py-0.5 rounded">
+                                #{idx + 1}
+                              </span>
+                              <span className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity bg-white/90 text-slate-800 rounded-full p-1 text-[9px]">
+                                🔍
+                              </span>
+                            </a>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="md:col-span-2 space-y-3">

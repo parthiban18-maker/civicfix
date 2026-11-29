@@ -300,12 +300,13 @@ export default function DeptAdminDashboard() {
 
   // Department Metrics
   const total = complaints.length;
-  const unassigned = complaints.filter(c => !c.assigned_worker_id && !['Resolved', 'Rejected'].includes(c.status)).length;
+  const unassigned = complaints.filter(c => !c.assigned_worker_id && !['Resolved', 'Rejected', 'Cancelled', 'Blocked'].includes(c.status)).length;
   const inProgress = complaints.filter(c => ['Assigned', 'In Progress'].includes(c.status)).length;
+  const blocked = complaints.filter(c => c.status === 'Blocked').length;
   const awaitingVerification = complaints.filter(c => c.status === 'Awaiting Verification').length;
   const resolved = complaints.filter(c => c.status === 'Resolved').length;
   const overdue = complaints.filter(c => c.is_overdue === 1).length;
-  const highRisk = complaints.filter(c => ['High', 'Severe'].includes(c.risk_level) && c.status !== 'Resolved').length;
+  const highRisk = complaints.filter(c => ['High', 'Severe'].includes(c.risk_level) && !['Resolved', 'Cancelled', 'Blocked'].includes(c.status)).length;
 
   return (
     <div className="min-h-screen bg-[#F4F8FD] flex flex-col">
@@ -403,7 +404,7 @@ export default function DeptAdminDashboard() {
         {activeTab === 'complaints' && (
           <>
             {/* Metric Cards Row */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-8">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 mb-8">
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-mutedtext">Total Issues</div>
                 <div className="text-2xl font-extrabold text-deepnavy mt-1">{total}</div>
@@ -417,6 +418,11 @@ export default function DeptAdminDashboard() {
           <div className="bg-white p-4 rounded-2xl border border-indigo-100 shadow-xs">
             <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-700">In Field</div>
             <div className="text-2xl font-extrabold text-indigo-700 mt-1">{inProgress}</div>
+          </div>
+
+          <div className="bg-white p-4 rounded-2xl border border-red-100 shadow-xs">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-red-700">⛔ Blocked</div>
+            <div className="text-2xl font-extrabold text-red-700 mt-1">{blocked}</div>
           </div>
 
           <div className="bg-white p-4 rounded-2xl border border-purple-100 shadow-xs">
@@ -490,9 +496,10 @@ export default function DeptAdminDashboard() {
                 <option value="Under Review">Under Review</option>
                 <option value="Assigned">Assigned</option>
                 <option value="In Progress">In Progress</option>
-                <option value="Blocked">Blocked</option>
+                <option value="Blocked">Blocked / On Hold</option>
                 <option value="Awaiting Verification">Awaiting Verification</option>
                 <option value="Resolved">Resolved</option>
+                <option value="Cancelled">Cancelled</option>
               </select>
             </div>
 
@@ -619,10 +626,10 @@ export default function DeptAdminDashboard() {
                   <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-mutedtext">
                     <th className="py-3 px-3">ID</th>
                     <th className="py-3 px-3">Category</th>
-                    <th className="py-3 px-4">Title & Location</th>
+                    <th className="py-3 px-4 min-w-[220px] max-w-[320px]">Title & Location</th>
                     <th className="py-3 px-3">Submitted (IST)</th>
                     <th className="py-3 px-3">Priority / Risk</th>
-                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3 min-w-[120px] whitespace-nowrap">Status</th>
                     <th className="py-3 px-3">Assigned Worker</th>
                     <th className="py-3 px-3">Resolution Deadline</th>
                     <th className="py-3 px-3 text-right">Actions</th>
@@ -631,21 +638,33 @@ export default function DeptAdminDashboard() {
                 <tbody className="divide-y divide-slate-100">
                   {complaints.map((c) => (
                     <tr key={c.id} className="hover:bg-blue-50/30 transition-colors">
-                      <td className="py-3 px-3 font-mono font-bold text-civicblue text-xs">
+                      <td className="py-3 px-3 font-mono font-bold text-civicblue text-xs align-top">
                         {c.complaint_code}
                       </td>
-                      <td className="py-3 px-3 text-xs font-semibold text-deepnavy">
+                      <td className="py-3 px-3 text-xs font-semibold text-deepnavy align-top">
                         {c.category}
                       </td>
-                      <td className="py-3 px-4 max-w-xs">
-                        <div className="font-bold text-deepnavy truncate text-xs">{c.title}</div>
-                        <div className="text-[11px] text-mutedtext truncate">📍 {c.location}</div>
-                        <div className="text-[10px] text-slate-500">Citizen: {c.citizen_name || 'Verified Citizen'}</div>
+                      <td className="py-3 px-4 min-w-[220px] max-w-[320px] align-top">
+                        <div className="font-bold text-deepnavy text-xs leading-snug">{c.title}</div>
+                        <div className="text-[11px] text-mutedtext mt-0.5">
+                          <a
+                            href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent((c.latitude && c.longitude) ? `${c.location || ''} ${c.latitude},${c.longitude}`.trim() : (c.location || ''))}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="hover:text-tealaccent hover:underline text-slate-600 flex items-start gap-1 cursor-pointer"
+                            title="Open exact pin in Google Maps"
+                          >
+                            <span className="shrink-0 text-xs mt-0.5">📍</span>
+                            <span className="leading-relaxed break-words">{c.location}</span>
+                            <span className="text-[9px] opacity-70 shrink-0 mt-0.5">↗</span>
+                          </a>
+                        </div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">Citizen: {c.citizen_name || 'Verified Citizen'}</div>
                       </td>
-                      <td className="py-3 px-3 text-xs text-slate-600 whitespace-nowrap">
+                      <td className="py-3 px-3 text-xs text-slate-600 whitespace-nowrap align-top">
                         {c.formatted_submitted || c.created_at}
                       </td>
-                      <td className="py-3 px-3">
+                      <td className="py-3 px-3 align-top">
                         <span className={`inline-block text-[10px] font-bold px-1.5 py-0.5 rounded ${
                           c.priority === 'Critical' ? 'bg-red-100 text-red-800' :
                           c.priority === 'High' ? 'bg-orange-100 text-orange-800' :
@@ -658,23 +677,30 @@ export default function DeptAdminDashboard() {
                           <span className="block text-[10px] text-red-600 font-bold mt-0.5">⚠️ High Risk</span>
                         )}
                       </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
+                      <td className="py-3 px-3 whitespace-nowrap min-w-[120px] align-top">
                         <span className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded-full ${
                           c.status === 'Resolved' ? 'bg-emerald-100 text-emerald-800' :
                           c.status === 'In Progress' ? 'bg-amber-100 text-amber-800' :
+                          c.status === 'Blocked' ? 'bg-red-100 text-red-800 border border-red-300' :
+                          c.status === 'Cancelled' ? 'bg-slate-100 text-slate-700 border border-slate-300' :
                           c.status === 'Awaiting Verification' ? 'bg-purple-100 text-purple-800' :
                           c.status === 'Assigned' ? 'bg-blue-100 text-blue-800' :
                           'bg-slate-100 text-slate-800'
                         }`}>
-                          {c.status}
+                          {c.status === 'Blocked' ? '⛔ Blocked' : c.status === 'Cancelled' ? '🚫 Cancelled' : c.status}
                         </span>
+                        {c.status === 'Blocked' && c.blocked_reason && (
+                          <span className="block text-[10px] text-red-600 font-semibold mt-0.5 truncate max-w-[140px]" title={c.blocked_reason}>
+                            {c.blocked_reason}
+                          </span>
+                        )}
                         {c.is_overdue === 1 && (
                           <span className="block text-[10px] font-bold text-red-600 mt-0.5">
                             Overdue ({c.overdue_minutes}m)
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-xs">
+                      <td className="py-3 px-3 text-xs align-top">
                         {c.worker_name ? (
                           <div>
                             <span className="font-semibold text-deepnavy">{c.worker_name}</span>
@@ -691,7 +717,7 @@ export default function DeptAdminDashboard() {
                           <span className="text-amber-600 font-bold text-xs">Unassigned</span>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-xs whitespace-nowrap">
+                      <td className="py-3 px-3 text-xs whitespace-nowrap align-top">
                         <div>{c.formatted_deadline || 'Not set'}</div>
                         {!['Resolved', 'Rejected', 'Cancelled'].includes(c.status) && (
                           <button
@@ -702,7 +728,7 @@ export default function DeptAdminDashboard() {
                           </button>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-right space-x-1 whitespace-nowrap">
+                      <td className="py-3 px-3 text-right space-x-1 whitespace-nowrap align-top">
                         <button
                           onClick={() => openComplaintDetails(c.id)}
                           className="px-2 py-1 rounded bg-blue-50 hover:bg-blue-100 text-civicblue text-xs font-semibold"
@@ -1434,42 +1460,114 @@ export default function DeptAdminDashboard() {
                     <div><span className="text-mutedtext block">Worker</span><strong>{complaintDetails.worker_name || 'Unassigned'}</strong></div>
                   </div>
 
-                  <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <strong>📍 {complaintDetails.location}</strong>
-                      {complaintDetails.latitude && complaintDetails.longitude && (
-                        <a
-                          href={`https://www.openstreetmap.org/?mlat=${complaintDetails.latitude}&mlon=${complaintDetails.longitude}#map=17/${complaintDetails.latitude}/${complaintDetails.longitude}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-2.5 py-1 rounded-lg bg-blue-50 text-civicblue font-bold border border-blue-200"
-                        >
-                          🗺️ Map View
-                        </a>
-                      )}
+                  <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <strong className="text-sm text-deepnavy">📍 {complaintDetails.location}</strong>
+                      <a
+                        href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                          (complaintDetails.latitude && complaintDetails.longitude)
+                            ? `${complaintDetails.location || ''} ${complaintDetails.latitude},${complaintDetails.longitude}`.trim()
+                            : (complaintDetails.location || '')
+                        )}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors shadow-2xs hover:shadow-xs cursor-pointer"
+                        title="Open exact pin on Google Maps"
+                      >
+                        <span>🗺️</span>
+                        <span>View on Google Maps</span>
+                        <span className="text-[10px]">↗</span>
+                      </a>
                     </div>
                     <p className="text-slate-600">{complaintDetails.description || 'No narrative description provided.'}</p>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    {resolveMediaUrl(complaintDetails.photo_url) && (
-                      <div>
-                        <span className="font-bold text-deepnavy block mb-1">Citizen Incident Photo:</span>
-                        <img
-                          src={resolveMediaUrl(complaintDetails.photo_url)}
-                          alt="Reported evidence"
-                          className="w-full h-44 object-cover rounded-xl border border-slate-200"
-                        />
-                      </div>
-                    )}
+                  <div className="space-y-4">
+                    {/* Citizen Incident Photos (All Attached Photos) */}
+                    <div>
+                      {(() => {
+                        const allPhotos = (Array.isArray(complaintDetails.photo_urls) && complaintDetails.photo_urls.length > 0)
+                          ? complaintDetails.photo_urls
+                          : (complaintDetails.photo_url ? [complaintDetails.photo_url] : []);
+                        
+                        return (
+                          <div>
+                            <div className="flex items-center justify-between mb-2">
+                              <span className="font-bold text-deepnavy text-xs uppercase tracking-wider block">
+                                Citizen Incident Evidence:
+                              </span>
+                              {allPhotos.length > 0 ? (
+                                <span className="text-[11px] font-bold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-md">
+                                  {allPhotos.length} Photo{allPhotos.length > 1 ? 's' : ''} Attached
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-mutedtext italic">No photos attached</span>
+                              )}
+                            </div>
+
+                            {allPhotos.length > 0 ? (
+                              <div className={`grid gap-2.5 ${
+                                allPhotos.length === 1 ? 'grid-cols-1 max-w-sm' :
+                                allPhotos.length === 2 ? 'grid-cols-2' :
+                                allPhotos.length === 3 ? 'grid-cols-3' :
+                                allPhotos.length === 4 ? 'grid-cols-2 sm:grid-cols-4' :
+                                'grid-cols-2 sm:grid-cols-3 md:grid-cols-5'
+                              }`}>
+                                {allPhotos.map((pUrl, pIdx) => {
+                                  const resolved = resolveMediaUrl(pUrl);
+                                  if (!resolved) return null;
+                                  return (
+                                    <a
+                                      key={pIdx}
+                                      href={resolved}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="group relative rounded-xl overflow-hidden border border-slate-200 aspect-video bg-slate-100 hover:shadow-md transition-all block cursor-pointer"
+                                      title={`Photo #${pIdx + 1} - Click to view full image in new tab`}
+                                    >
+                                      <img
+                                        src={resolved}
+                                        alt={`Citizen incident evidence ${pIdx + 1}`}
+                                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                      />
+                                      <span className="absolute bottom-1.5 left-1.5 bg-black/60 text-white text-[10px] font-bold px-2 py-0.5 rounded">
+                                        #{pIdx + 1}
+                                      </span>
+                                      <span className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 transition-opacity bg-white/90 text-slate-800 rounded-full p-1 text-[10px] shadow-sm">
+                                        🔍 Full View
+                                      </span>
+                                    </a>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    {/* Field Resolution Proof (if completed by worker) */}
                     {resolveMediaUrl(complaintDetails.proof_url) && (
                       <div>
-                        <span className="font-bold text-emerald-700 block mb-1">Field Resolution Proof:</span>
-                        <img
-                          src={resolveMediaUrl(complaintDetails.proof_url)}
-                          alt="Resolution proof"
-                          className="w-full h-44 object-cover rounded-xl border border-emerald-200"
-                        />
+                        <span className="font-bold text-emerald-700 text-xs uppercase tracking-wider block mb-1.5">
+                          ✓ Field Crew Resolution Proof:
+                        </span>
+                        <a
+                          href={resolveMediaUrl(complaintDetails.proof_url)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="block group relative rounded-xl overflow-hidden border border-emerald-200 aspect-video bg-slate-100 max-w-sm"
+                          title="Click to view full completion proof image"
+                        >
+                          <img
+                            src={resolveMediaUrl(complaintDetails.proof_url)}
+                            alt="Resolution proof"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                          />
+                          <span className="absolute bottom-1.5 left-1.5 bg-emerald-800/80 text-white text-[10px] font-bold px-2 py-0.5 rounded">
+                            Resolution Proof
+                          </span>
+                        </a>
                       </div>
                     )}
                   </div>

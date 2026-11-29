@@ -20,6 +20,7 @@ import SuperAdminDashboard from './pages/SuperAdminDashboard';
 import UnifiedAdminLogin from './pages/UnifiedAdminLogin';
 import UnifiedAdminDashboard from './pages/UnifiedAdminDashboard';
 import LegalInfo from './pages/LegalInfo';
+import ErrorBoundary from './components/ErrorBoundary';
 
 function ProtectedRoute({ children, allowedRoles }) {
   const { user, isAuthenticated, loading, getDashboardPath } = useAuth();
@@ -57,72 +58,76 @@ export default function App() {
           <Navbar />
           
           <main className="flex-grow">
-            <Routes>
-              {/* Public Landing & Informational */}
-              <Route path="/" element={<Home />} />
+            <ErrorBoundary>
+              <Routes>
+                {/* Public Landing & Informational */}
+                <Route path="/" element={<Home />} />
+                <Route path="/login" element={<Navigate to="/#login" replace />} />
+                <Route path="/portals" element={<Navigate to="/#login" replace />} />
 
-              {/* 5 Dedicated Role Login Portals */}
-              <Route path="/login/citizen" element={<CitizenLogin />} />
-              <Route path="/login/department-admin" element={<DeptAdminLogin />} />
-              <Route path="/login/worker" element={<WorkerLogin />} />
-              <Route path="/login/super-admin" element={<SuperAdminLogin />} />
-              <Route path="/login/unified-admin" element={<UnifiedAdminLogin />} />
+                {/* 5 Dedicated Role Login Portals */}
+                <Route path="/login/citizen" element={<CitizenLogin />} />
+                <Route path="/login/department-admin" element={<DeptAdminLogin />} />
+                <Route path="/login/worker" element={<WorkerLogin />} />
+                <Route path="/login/super-admin" element={<SuperAdminLogin />} />
+                <Route path="/login/unified-admin" element={<UnifiedAdminLogin />} />
 
-              {/* Citizen Registration & Password Recovery */}
-              <Route path="/register" element={<Register />} />
-              <Route path="/forgot-password" element={<ForgotPassword />} />
-              <Route path="/privacy" element={<LegalInfo mode="privacy" />} />
-              <Route path="/terms" element={<LegalInfo mode="terms" />} />
+                {/* Citizen Registration & Password Recovery */}
+                <Route path="/register" element={<Register />} />
+                <Route path="/forgot-password" element={<ForgotPassword />} />
+                <Route path="/privacy" element={<LegalInfo mode="privacy" />} />
+                <Route path="/terms" element={<LegalInfo mode="terms" />} />
 
-              {/* Role-Specific Protected Dashboards */}
-              <Route
-                path="/citizen/dashboard"
-                element={
-                  <ProtectedRoute allowedRoles={['CITIZEN']}>
-                    <CitizenDashboard />
-                  </ProtectedRoute>
-                }
-              />
+                {/* Role-Specific Protected Dashboards */}
+                <Route
+                  path="/citizen/dashboard"
+                  element={
+                    <ProtectedRoute allowedRoles={['CITIZEN']}>
+                      <CitizenDashboard />
+                    </ProtectedRoute>
+                  }
+                />
 
-              <Route
-                path="/admin/dashboard"
-                element={
-                  <ProtectedRoute allowedRoles={['DEPT_ADMIN', 'SUPER_ADMIN']}>
-                    <DeptAdminDashboard />
-                  </ProtectedRoute>
-                }
-              />
+                <Route
+                  path="/admin/dashboard"
+                  element={
+                    <ProtectedRoute allowedRoles={['DEPT_ADMIN', 'SUPER_ADMIN']}>
+                      <DeptAdminDashboard />
+                    </ProtectedRoute>
+                  }
+                />
 
-              <Route
-                path="/worker/dashboard"
-                element={
-                  <ProtectedRoute allowedRoles={['WORKER']}>
-                    <WorkerDashboard />
-                  </ProtectedRoute>
-                }
-              />
+                <Route
+                  path="/worker/dashboard"
+                  element={
+                    <ProtectedRoute allowedRoles={['WORKER']}>
+                      <WorkerDashboard />
+                    </ProtectedRoute>
+                  }
+                />
 
-              <Route
-                path="/super-admin/dashboard"
-                element={
-                  <ProtectedRoute allowedRoles={['SUPER_ADMIN']}>
-                    <SuperAdminDashboard />
-                  </ProtectedRoute>
-                }
-              />
+                <Route
+                  path="/super-admin/dashboard"
+                  element={
+                    <ProtectedRoute allowedRoles={['SUPER_ADMIN']}>
+                      <SuperAdminDashboard />
+                    </ProtectedRoute>
+                  }
+                />
 
-              <Route
-                path="/unified-admin/dashboard"
-                element={
-                  <ProtectedRoute allowedRoles={['UNIFIED_ADMIN', 'SUPER_ADMIN']}>
-                    <UnifiedAdminDashboard />
-                  </ProtectedRoute>
-                }
-              />
+                <Route
+                  path="/unified-admin/dashboard"
+                  element={
+                    <ProtectedRoute allowedRoles={['UNIFIED_ADMIN', 'SUPER_ADMIN']}>
+                      <UnifiedAdminDashboard />
+                    </ProtectedRoute>
+                  }
+                />
 
-              {/* Catch-all redirect */}
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+                {/* Catch-all redirect */}
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </ErrorBoundary>
           </main>
 
           <Footer />

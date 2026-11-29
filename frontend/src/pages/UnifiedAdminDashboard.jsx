@@ -644,7 +644,7 @@ export default function UnifiedAdminDashboard() {
                   </span>
                 </div>
                 <p className="text-xs text-mutedtext mt-0.5">
-                  Real-time citywide complaint management, department coordination and workforce operations.
+                  Administrator: <strong className="text-deepnavy">{user?.name || 'Unified Administrator'}</strong> | Real-time citywide complaint management & workforce operations.
                 </p>
               </div>
             </div>
@@ -1279,11 +1279,13 @@ export default function UnifiedAdminDashboard() {
                                 <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                                   c.status === 'Resolved' ? 'bg-emerald-100 text-tealaccent' :
                                   c.status === 'In Progress' ? 'bg-amber-100 text-amber-800' :
+                                  c.status === 'Blocked' ? 'bg-red-100 text-red-800 border border-red-200 font-bold' :
+                                  c.status === 'Cancelled' ? 'bg-slate-100 text-slate-700' :
                                   c.status === 'Awaiting Verification' ? 'bg-violet-100 text-violetaccent' :
                                   c.status === 'Assigned' ? 'bg-indigo-100 text-indigo-700' :
                                   'bg-blue-100 text-civicblue'
                                 }`}>
-                                  {c.status}
+                                  {c.status === 'Blocked' ? '⛔ Blocked' : c.status === 'Cancelled' ? '🚫 Cancelled' : c.status}
                                 </span>
                               </td>
                               <td className="py-2.5 px-2">
@@ -1613,8 +1615,10 @@ export default function UnifiedAdminDashboard() {
                     <option value="Under Review">Under Review</option>
                     <option value="Assigned">Assigned</option>
                     <option value="In Progress">In Progress</option>
+                    <option value="Blocked">Blocked / On Hold</option>
                     <option value="Awaiting Verification">Awaiting Verification</option>
                     <option value="Resolved">Resolved</option>
+                    <option value="Cancelled">Cancelled</option>
                     <option value="Rejected">Rejected</option>
                   </select>
                 </div>
@@ -1725,11 +1729,11 @@ export default function UnifiedAdminDashboard() {
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-mutedtext">
                       <th className="py-3 px-3">Complaint ID</th>
-                      <th className="py-3 px-4">Title & Location</th>
+                      <th className="py-3 px-4 min-w-[220px] max-w-[320px]">Title & Location</th>
                       <th className="py-3 px-3">Category</th>
                       <th className="py-3 px-3">Department</th>
                       <th className="py-3 px-2">Priority</th>
-                      <th className="py-3 px-2">Status</th>
+                      <th className="py-3 px-2 min-w-[120px] whitespace-nowrap">Status</th>
                       <th className="py-3 px-3">Assigned Worker</th>
                       <th className="py-3 px-3">Submitted (IST)</th>
                       <th className="py-3 px-3">Deadline (IST)</th>
@@ -1741,7 +1745,7 @@ export default function UnifiedAdminDashboard() {
                       <tr key={c.id} className="hover:bg-blue-50/40 transition-colors">
                         
                         {/* ID */}
-                        <td className="py-3 px-3">
+                        <td className="py-3 px-3 align-top">
                           <button
                             onClick={() => openComplaintDetails(c.id)}
                             className="font-mono font-bold text-civicblue hover:underline text-xs flex items-center gap-1"
@@ -1751,28 +1755,42 @@ export default function UnifiedAdminDashboard() {
                         </td>
 
                         {/* Title & Location */}
-                        <td className="py-3 px-4">
-                          <div className="font-bold text-deepnavy text-xs">{c.title}</div>
-                          <div className="text-[11px] text-mutedtext flex items-center gap-1 mt-0.5">
-                            <span>📍</span>
-                            <span className="truncate max-w-[200px]">{c.location}</span>
+                        <td className="py-3 px-4 min-w-[220px] max-w-[320px] align-top">
+                          <div className="font-bold text-deepnavy text-xs leading-snug">{c.title}</div>
+                          <div className="text-[11px] text-mutedtext flex items-start gap-1 mt-0.5">
+                            <span className="shrink-0 text-xs mt-0.5">📍</span>
+                            <span className="leading-relaxed break-words">{c.location}</span>
+                            <a
+                              href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                                (c.latitude && c.longitude)
+                                  ? `${c.location || ''} ${c.latitude},${c.longitude}`.trim()
+                                  : (c.location || '')
+                              )}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-civicblue hover:text-blue-700 ml-1 inline-flex items-center shrink-0 mt-0.5"
+                              title="Open in Google Maps"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span className="text-[10px]">🗺️ ↗</span>
+                            </a>
                           </div>
                         </td>
 
                         {/* Category */}
-                        <td className="py-3 px-3 text-slate-700 font-medium">
+                        <td className="py-3 px-3 text-slate-700 font-medium align-top">
                           {c.category}
                         </td>
 
                         {/* Department Badge */}
-                        <td className="py-3 px-3">
+                        <td className="py-3 px-3 align-top">
                           <span className="inline-block text-[10px] font-bold text-deepnavy bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
                             {dCodeOrName(c.department_name, c.department_code)}
                           </span>
                         </td>
 
                         {/* Priority */}
-                        <td className="py-3 px-2">
+                        <td className="py-3 px-2 align-top">
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                             c.priority === 'Critical' ? 'bg-red-100 text-red-800 border border-red-200' :
                             c.priority === 'High' ? 'bg-orange-100 text-orange-800' :
@@ -1784,20 +1802,27 @@ export default function UnifiedAdminDashboard() {
                         </td>
 
                         {/* Status */}
-                        <td className="py-3 px-2">
+                        <td className="py-3 px-2 min-w-[120px] whitespace-nowrap align-top">
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap ${
                             c.status === 'Resolved' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
                             c.status === 'In Progress' ? 'bg-amber-100 text-amber-800 border border-amber-200 animate-pulse' :
+                            c.status === 'Blocked' ? 'bg-red-100 text-red-800 border border-red-300 font-bold' :
+                            c.status === 'Cancelled' ? 'bg-slate-100 text-slate-700 border border-slate-300' :
                             c.status === 'Awaiting Verification' ? 'bg-purple-100 text-purple-800 border border-purple-200' :
                             c.status === 'Assigned' ? 'bg-indigo-100 text-indigo-800' :
                             'bg-blue-50 text-civicblue'
                           }`}>
-                            {c.status}
+                            {c.status === 'Blocked' ? '⛔ Blocked' : c.status === 'Cancelled' ? '🚫 Cancelled' : c.status}
                           </span>
+                          {c.status === 'Blocked' && c.blocked_reason && (
+                            <span className="block text-[10px] text-red-600 font-medium mt-0.5 max-w-[130px] truncate" title={c.blocked_reason}>
+                              {c.blocked_reason}
+                            </span>
+                          )}
                         </td>
 
                         {/* Assigned Worker */}
-                        <td className="py-3 px-3 text-xs">
+                        <td className="py-3 px-3 text-xs align-top">
                           {c.worker_name ? (
                             <div>
                               <span className="font-semibold text-slate-800">{c.worker_name}</span>
@@ -1813,12 +1838,12 @@ export default function UnifiedAdminDashboard() {
                         </td>
 
                         {/* Submitted */}
-                        <td className="py-3 px-3 text-slate-600 whitespace-nowrap">
+                        <td className="py-3 px-3 text-slate-600 whitespace-nowrap align-top">
                           {c.formatted_submitted}
                         </td>
 
                         {/* Deadline */}
-                        <td className="py-3 px-3 whitespace-nowrap">
+                        <td className="py-3 px-3 whitespace-nowrap align-top">
                           {c.formatted_deadline && c.formatted_deadline !== 'Not set' ? (
                             <div>
                               <div className={c.is_overdue ? 'text-red-600 font-bold' : 'text-slate-700'}>
@@ -1836,7 +1861,7 @@ export default function UnifiedAdminDashboard() {
                         </td>
 
                         {/* Actions */}
-                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <td className="py-3 px-3 text-right whitespace-nowrap align-top">
                           <div className="flex items-center justify-end gap-1.5">
                             <button
                               onClick={() => openAssignModal(c)}
@@ -2606,20 +2631,78 @@ export default function UnifiedAdminDashboard() {
               <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
                 <span className="text-[10px] font-bold uppercase text-mutedtext block mb-1">Citizen Description</span>
                 <p className="text-slate-800 leading-relaxed">{selectedComplaint.description || 'No additional details provided.'}</p>
-                <div className="mt-2 text-[11px] text-mutedtext">📍 Location: <strong>{selectedComplaint.location}</strong></div>
+                <div className="mt-2 text-[11px] text-mutedtext flex items-center gap-2 flex-wrap">
+                  <span>📍 Location: <strong>{selectedComplaint.location}</strong></span>
+                  <a
+                    href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                      (selectedComplaint.latitude && selectedComplaint.longitude)
+                        ? `${selectedComplaint.location || ''} ${selectedComplaint.latitude},${selectedComplaint.longitude}`.trim()
+                        : (selectedComplaint.location || '')
+                    )}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2 py-0.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-300 text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
+                    title="Open location on Google Maps"
+                  >
+                    <span>🗺️ View on Google Maps</span>
+                    <span className="text-[10px]">↗</span>
+                  </a>
+                </div>
               </div>
 
               {/* Photo Evidence if uploaded */}
-              {resolveMediaUrl(selectedComplaint.photo_url) && (
-                <div>
-                  <span className="text-[10px] font-bold uppercase text-mutedtext block mb-1">Citizen Photo Evidence</span>
-                  <img
-                    src={resolveMediaUrl(selectedComplaint.photo_url)}
-                    alt="Complaint Evidence"
-                    className="w-full max-h-56 object-cover rounded-2xl border border-slate-200"
-                  />
-                </div>
-              )}
+              {(() => {
+                const photos = Array.isArray(selectedComplaint.photo_urls) && selectedComplaint.photo_urls.length > 0
+                  ? selectedComplaint.photo_urls
+                  : (selectedComplaint.photo_url ? [selectedComplaint.photo_url] : []);
+                if (photos.length === 0) return null;
+                return (
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-[10px] font-bold uppercase text-mutedtext">
+                        Citizen Photo Evidence
+                      </span>
+                      <span className="text-[10px] bg-teal-50 text-teal-700 font-bold px-2 py-0.5 rounded border border-teal-200">
+                        {photos.length} photo{photos.length > 1 ? 's' : ''} attached
+                      </span>
+                    </div>
+                    <div className={`grid gap-2.5 ${
+                      photos.length === 1 ? 'grid-cols-1 max-w-sm' :
+                      photos.length === 2 ? 'grid-cols-2' :
+                      photos.length === 3 ? 'grid-cols-3' :
+                      photos.length === 4 ? 'grid-cols-2 sm:grid-cols-4' :
+                      'grid-cols-2 sm:grid-cols-3 md:grid-cols-5'
+                    }`}>
+                      {photos.map((p, idx) => {
+                        const resolved = resolveMediaUrl(p);
+                        if (!resolved) return null;
+                        return (
+                          <a
+                            key={idx}
+                            href={resolved}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="group relative rounded-xl overflow-hidden border border-slate-200 aspect-video bg-slate-100 hover:shadow-md transition-all block cursor-pointer"
+                            title={`Photo #${idx + 1} - Click to view full image in new tab`}
+                          >
+                            <img
+                              src={resolved}
+                              alt={`Evidence photo ${idx + 1}`}
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            />
+                            <span className="absolute bottom-1.5 left-1.5 bg-black/60 text-white text-[10px] font-bold px-2 py-0.5 rounded">
+                              #{idx + 1}
+                            </span>
+                            <span className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 transition-opacity bg-white/90 text-slate-800 rounded-full p-1 text-[10px] shadow-sm">
+                              🔍 Full View
+                            </span>
+                          </a>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Citizen & Worker Contacts */}
               <div className="grid grid-cols-2 gap-3">

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { resolveMediaUrl } from '../config/api';
@@ -38,8 +38,36 @@ export default function CitizenDashboard() {
     location_capture_method: 'MANUAL',
     priority: 'Medium'
   });
-  const [photoFile, setPhotoFile] = useState(null);
-  const [photoPreview, setPhotoPreview] = useState(null);
+  // Multiple Photos state (up to 5 photos)
+  const [photoFiles, setPhotoFiles] = useState([]);
+  const [photoPreviews, setPhotoPreviews] = useState([]);
+
+  // Hierarchical Location (State -> District -> City -> Street)
+  const [locState, setLocState] = useState('Tamil Nadu');
+  const [locDistrict, setLocDistrict] = useState('');
+  const [locCity, setLocCity] = useState('');
+  const [locStreet, setLocStreet] = useState('');
+
+  const [stateList, setStateList] = useState([]);
+  const [districtList, setDistrictList] = useState([]);
+  const [cityList, setCityList] = useState([]);
+  const [streetSuggestions, setStreetSuggestions] = useState([]);
+
+  const [isSearchingStreets, setIsSearchingStreets] = useState(false);
+  const [showStateDropdown, setShowStateDropdown] = useState(false);
+  const [showDistrictDropdown, setShowDistrictDropdown] = useState(false);
+  const [showCityDropdown, setShowCityDropdown] = useState(false);
+  const [showStreetDropdown, setShowStreetDropdown] = useState(false);
+
+  const [isStateVerified, setIsStateVerified] = useState(true);
+  const [isDistrictVerified, setIsDistrictVerified] = useState(false);
+  const [isCityVerified, setIsCityVerified] = useState(false);
+  const [isStreetVerified, setIsStreetVerified] = useState(false);
+  const [isLocationVerified, setIsLocationVerified] = useState(false);
+
+  const streetSearchTimeoutRef = useRef(null);
+  const locationHierarchyContainerRef = useRef(null);
+  const streetContainerRef = useRef(null);
 
   // Geolocation & Live Address Detection State
   const [locating, setLocating] = useState(false);
@@ -63,8 +91,13 @@ export default function CitizenDashboard() {
   const [reviewSubmitting, setReviewSubmitting] = useState(false);
   const [feedbackSuccessNotice, setFeedbackSuccessNotice] = useState(null);
 
-  // Delete Confirmation Dialog & Action Feedback
+  // Delete & Cancellation Modal State
   const [deleteConfirmTarget, setDeleteConfirmTarget] = useState(null);
+  const [modalMode, setModalMode] = useState('delete'); // 'delete' or 'cancel'
+  const [cancelReasonCategory, setCancelReasonCategory] = useState('Issue already resolved / fixed');
+  const [cancelNotes, setCancelNotes] = useState('');
+  const [cancelProofFile, setCancelProofFile] = useState(null);
+  const [cancelProofPreview, setCancelProofPreview] = useState(null);
   const [deleting, setDeleting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionFeedback, setActionFeedback] = useState(null); // { type: 'success' | 'error', message: '' }
@@ -145,18 +178,223 @@ export default function CitizenDashboard() {
     }
   };
 
-  // Handle Photo Select
-  const handlePhotoChange = (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      if (file.size > 10 * 1024 * 1024) {
-        setFormError('Photo size must be less than 10MB');
-        return;
+  // Load States on mount
+  useEffect(() => {
+    if (token) {
+      fetch(`${API_BASE}/location/states`, { headers: { Authorization: `Bearer ${token}` } })
+        .then(r => r.ok ? r.json() : [])
+        .then(data => setStateList(Array.isArray(data) ? data : []))
+        .catch(() => {});
+    }
+  }, [token]);
+
+  // Load Districts when State changes
+  useEffect(() => {
+    if (locState && token) {
+      fetch(`${API_BASE}/location/districts?state=${encodeURIComponent(locState)}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      })
+        .then(r => r.ok ? r.json() : [])
+        .then(data => setDistrictList(Array.isArray(data) ? data : []))
+        .catch(() => {});
+    } else {
+      setDistrictList([]);
+    }
+  }, [locState, token]);
+
+  // Load Cities when District or State changes
+  useEffect(() => {
+    if (locDistrict && token) {
+      fetch(`${API_BASE}/location/cities?state=${encodeURIComponent(locState)}&district=${encodeURIComponent(locDistrict)}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      })
+        .then(r => r.ok ? r.json() : [])
+        .then(data => setCityList(Array.isArray(data) ? data : []))
+        .catch(() => {});
+    } else {
+      setCityList([]);
+    }
+  }, [locDistrict, locState, token]);
+
+  // Close location recommendations when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (locationHierarchyContainerRef.current && !locationHierarchyContainerRef.current.contains(e.target)) {
+        setShowStateDropdown(false);
+        setShowDistrictDropdown(false);
+        setShowCityDropdown(false);
+        setShowStreetDropdown(false);
       }
-      setPhotoFile(file);
-      setPhotoPreview(URL.createObjectURL(file));
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Handle Photo Select (Up to 5 photos)
+  const handlePhotosChange = (e) => {
+    const selectedFiles = Array.from(e.target.files || []);
+    if (selectedFiles.length === 0) return;
+
+    const validFiles = [];
+    let hasOversized = false;
+
+    selectedFiles.forEach(file => {
+      if (file.size > 10 * 1024 * 1024) {
+        hasOversized = true;
+      } else if (file.type.startsWith('image/')) {
+        validFiles.push(file);
+      }
+    });
+
+    if (hasOversized) {
+      setFormError('One or more files exceeded the 10MB size limit.');
+    }
+
+    const availableSlots = 5 - photoFiles.length;
+    if (availableSlots <= 0) {
+      setFormError('Maximum 5 photo attachments allowed.');
+      return;
+    }
+
+    const filesToAdd = validFiles.slice(0, availableSlots);
+    if (validFiles.length > availableSlots) {
+      setFormError(`Only ${availableSlots} more photo(s) could be attached. Maximum 5 photos allowed.`);
+    } else if (!hasOversized) {
       setFormError('');
     }
+
+    const newPreviews = filesToAdd.map(f => URL.createObjectURL(f));
+    setPhotoFiles(prev => [...prev, ...filesToAdd]);
+    setPhotoPreviews(prev => [...prev, ...newPreviews]);
+  };
+
+  const handleRemovePhoto = (index) => {
+    setPhotoFiles(prev => prev.filter((_, i) => i !== index));
+    setPhotoPreviews(prev => prev.filter((_, i) => i !== index));
+  };
+
+  // 1. Select State from recommendations
+  const handleSelectState = (stateName) => {
+    setLocState(stateName);
+    setIsStateVerified(true);
+    setShowStateDropdown(false);
+    // Reset subordinate selections
+    setLocDistrict('');
+    setIsDistrictVerified(false);
+    setLocCity('');
+    setIsCityVerified(false);
+    setLocStreet('');
+    setIsStreetVerified(false);
+    setIsLocationVerified(false);
+    setLocationSuccess(false);
+  };
+
+  // 2. Select District from recommendations
+  const handleSelectDistrict = (distName) => {
+    setLocDistrict(distName);
+    setIsDistrictVerified(true);
+    setShowDistrictDropdown(false);
+    // Reset subordinate selections
+    setLocCity('');
+    setIsCityVerified(false);
+    setLocStreet('');
+    setIsStreetVerified(false);
+    setIsLocationVerified(false);
+    setLocationSuccess(false);
+  };
+
+  // 3. Select City / Town / Area from recommendations
+  const handleSelectCity = (cityName) => {
+    setLocCity(cityName);
+    setIsCityVerified(true);
+    setShowCityDropdown(false);
+    setLocStreet('');
+    setIsStreetVerified(false);
+    setIsLocationVerified(false);
+    setLocationSuccess(false);
+  };
+
+  // 4. Street / Locality Search with Fuzzy Recommendations (all streets)
+  const handleStreetInputChange = (value) => {
+    setLocStreet(value);
+    setIsStreetVerified(false);
+    setIsLocationVerified(false);
+    setLocationSuccess(false);
+
+    if (streetSearchTimeoutRef.current) {
+      clearTimeout(streetSearchTimeoutRef.current);
+    }
+
+    if (!value || value.trim().length < 2) {
+      setStreetSuggestions([]);
+      setShowStreetDropdown(false);
+      setIsSearchingStreets(false);
+      return;
+    }
+
+    setIsSearchingStreets(true);
+    streetSearchTimeoutRef.current = setTimeout(async () => {
+      try {
+        const queryParams = new URLSearchParams({
+          street: value.trim(),
+          city: locCity || '',
+          district: locDistrict || '',
+          state: locState || ''
+        });
+        const res = await fetch(`${API_BASE}/location/streets?${queryParams.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (res.ok) {
+          const list = await res.json();
+          setStreetSuggestions(Array.isArray(list) ? list : []);
+          setShowStreetDropdown(true);
+        } else {
+          setStreetSuggestions([]);
+        }
+      } catch (err) {
+        console.warn('Street search error:', err);
+        setStreetSuggestions([]);
+      } finally {
+        setIsSearchingStreets(false);
+      }
+    }, 250);
+  };
+
+  // Select verified Street / Locality from recommendations
+  const handleSelectStreetSuggestion = (item) => {
+    const chosenStreet = item.street || item.name;
+    const chosenCity = item.city || locCity;
+    const chosenDistrict = item.district || locDistrict;
+    const chosenState = item.state || locState;
+
+    setLocStreet(chosenStreet);
+    if (!locCity && chosenCity) setLocCity(chosenCity);
+    if (!locDistrict && chosenDistrict) setLocDistrict(chosenDistrict);
+    if (!locState && chosenState) setLocState(chosenState);
+
+    setIsStreetVerified(true);
+    setIsCityVerified(true);
+    setIsDistrictVerified(true);
+    setIsStateVerified(true);
+    setIsLocationVerified(true);
+    setShowStreetDropdown(false);
+    setStreetSuggestions([]);
+    setLocationSuccess(true);
+    setLocationError('');
+    setFormError('');
+
+    const fullAddress = item.display_name || [chosenStreet, chosenCity, chosenDistrict, chosenState].filter(Boolean).join(', ');
+
+    setFormData(prev => ({
+      ...prev,
+      location: fullAddress,
+      latitude: item.lat,
+      longitude: item.lon,
+      location_accuracy: '',
+      location_capture_method: 'VERIFIED_SEARCH'
+    }));
+
+    setDetectedCoords({ latitude: item.lat, longitude: item.lon, accuracy: null });
   };
 
   // Calculate distance between two GPS coordinates in meters (Haversine formula)
@@ -175,17 +413,23 @@ export default function CitizenDashboard() {
     return R * c;
   };
 
-  // Convert GPS Coordinates to Human-Readable Street Address via Backend Proxy
+  // Convert GPS Coordinates to Structured Address (State, District, City, Street)
   const reverseGeocode = async (latitude, longitude, accuracy) => {
     try {
       const res = await fetch(`${API_BASE}/location/reverse-geocode?lat=${encodeURIComponent(latitude)}&lng=${encodeURIComponent(longitude)}`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       const data = await res.json();
-      if (res.ok && data.success && data.address) {
+      if (res.ok && data.success) {
+        if (data.state) { setLocState(data.state); setIsStateVerified(true); }
+        if (data.district) { setLocDistrict(data.district); setIsDistrictVerified(true); }
+        if (data.city) { setLocCity(data.city); setIsCityVerified(true); }
+        if (data.street) { setLocStreet(data.street); setIsStreetVerified(true); }
+
+        const fullAddr = data.address || [data.street, data.city, data.district, data.state].filter(Boolean).join(', ');
         setFormData(prev => ({
           ...prev,
-          location: data.address,
+          location: fullAddr,
           latitude: latitude,
           longitude: longitude,
           location_accuracy: accuracy ? Math.round(accuracy) : '',
@@ -193,11 +437,13 @@ export default function CitizenDashboard() {
         }));
         setDetectedCoords({ latitude, longitude, accuracy: accuracy ? Math.round(accuracy) : null });
         setLastGeocodedCoords({ lat: latitude, lng: longitude });
+        setIsLocationVerified(true);
+        setShowStreetDropdown(false);
         setLocationSuccess(true);
         setLocationError('');
         setUserEditedAddress(false);
+        setFormError('');
       } else {
-        // Fallback: GPS coordinates were captured, but reverse geocoding lookup returned an error
         setFormData(prev => ({
           ...prev,
           latitude: latitude,
@@ -206,8 +452,9 @@ export default function CitizenDashboard() {
           location_capture_method: 'GPS'
         }));
         setDetectedCoords({ latitude, longitude, accuracy: accuracy ? Math.round(accuracy) : null });
+        setIsLocationVerified(true);
         setLocationSuccess(true);
-        setLocationError(data.error || 'GPS coordinates detected, but reverse geocoding failed. Coordinates saved. Please type your street/landmark address.');
+        setLocationError(data.error || 'GPS detected. Street lookup timed out. Please choose from recommendations.');
       }
     } catch (err) {
       console.warn('Reverse geocode request error:', err);
@@ -219,8 +466,9 @@ export default function CitizenDashboard() {
         location_capture_method: 'GPS'
       }));
       setDetectedCoords({ latitude, longitude, accuracy: accuracy ? Math.round(accuracy) : null });
+      setIsLocationVerified(true);
       setLocationSuccess(true);
-      setLocationError('GPS coordinates captured. Reverse geocode server unreachable. Please type your street/landmark address manually.');
+      setLocationError('GPS coordinates captured. Please select your street from recommendations.');
     }
   };
 
@@ -347,6 +595,9 @@ export default function CitizenDashboard() {
   const handleClearGps = () => {
     stopLiveTracking();
     setDetectedCoords(null);
+    setLastGeocodedCoords(null);
+    setIsStreetVerified(false);
+    setIsLocationVerified(false);
     setLocationSuccess(false);
     setLocationError('');
     setFormData(prev => ({
@@ -365,6 +616,14 @@ export default function CitizenDashboard() {
     setLocationError('');
     setLocationSuccess(false);
     setLocating(false);
+    setPhotoFiles([]);
+    setPhotoPreviews([]);
+    setStreetSuggestions([]);
+    setIsSearchingStreets(false);
+    setShowStreetDropdown(false);
+    setShowStateDropdown(false);
+    setShowDistrictDropdown(false);
+    setShowCityDropdown(false);
   };
 
   // Automatically clean up GPS watch on component unmount
@@ -382,9 +641,23 @@ export default function CitizenDashboard() {
     setFormError('');
     setFormSuccess('');
 
-    if (!formData.title || !formData.location) {
-      return setFormError('Title and location are required');
+    if (!formData.title || !formData.title.trim()) {
+      return setFormError('Complaint title is required');
     }
+    if (!locState.trim() || !isStateVerified) {
+      return setFormError('Please select a verified State from the recommendations.');
+    }
+    if (!locDistrict.trim() || !isDistrictVerified) {
+      return setFormError('Please select a verified District from the recommendations.');
+    }
+    if (!locCity.trim() || !isCityVerified) {
+      return setFormError('Please select a verified City / Town / Area from the recommendations.');
+    }
+    if (!locStreet.trim() || !isStreetVerified) {
+      return setFormError('Please select a verified Street / Locality from the recommendations (all streets available in dropdown).');
+    }
+
+    const compiledLocation = formData.location || [locStreet.trim(), locCity.trim(), locDistrict.trim(), locState.trim()].filter(Boolean).join(', ');
 
     stopLiveTracking();
     setSubmitting(true);
@@ -393,13 +666,21 @@ export default function CitizenDashboard() {
       data.append('title', formData.title.trim());
       data.append('category', formData.category);
       data.append('description', formData.description.trim());
-      data.append('location', formData.location.trim());
+      data.append('location', compiledLocation);
+      data.append('state', locState.trim());
+      data.append('district', locDistrict.trim());
+      data.append('city', locCity.trim());
+      data.append('street', locStreet.trim());
       data.append('priority', formData.priority);
       if (formData.latitude) data.append('latitude', formData.latitude);
       if (formData.longitude) data.append('longitude', formData.longitude);
       if (formData.location_accuracy) data.append('location_accuracy', formData.location_accuracy);
-      data.append('location_capture_method', formData.location_capture_method || 'MANUAL');
-      if (photoFile) data.append('photo', photoFile);
+      data.append('location_capture_method', formData.location_capture_method || 'VERIFIED_SEARCH');
+
+      // Append all selected photos (up to 5 photos)
+      photoFiles.forEach(file => {
+        data.append('photos', file);
+      });
 
       const res = await fetch(`${API_BASE}/citizen/complaints`, {
         method: 'POST',
@@ -427,9 +708,18 @@ export default function CitizenDashboard() {
           location_capture_method: 'MANUAL',
           priority: 'Medium'
         });
+        setLocState('Tamil Nadu');
+        setLocDistrict('');
+        setLocCity('');
+        setLocStreet('');
+        setIsStateVerified(true);
+        setIsDistrictVerified(false);
+        setIsCityVerified(false);
+        setIsStreetVerified(false);
         setDetectedCoords(null);
-        setPhotoFile(null);
-        setPhotoPreview(null);
+        setPhotoFiles([]);
+        setPhotoPreviews([]);
+        setIsLocationVerified(false);
         loadComplaints();
         loadNotifications();
       }, 1500);
@@ -443,33 +733,28 @@ export default function CitizenDashboard() {
   // Deletion Eligibility and Status Validation
   const isEligibleForDelete = (complaint) => {
     if (!complaint) return false;
-    const blockedStatuses = ['Assigned', 'In Progress', 'Awaiting Verification', 'Resolved'];
-    if (blockedStatuses.includes(complaint.status)) return false;
-    if (complaint.assigned_worker_id) return false;
+    // Only resolved municipal tickets cannot be deleted to preserve completed work audit records
+    if (complaint.status === 'Resolved') return false;
     return true;
   };
 
   const getDeleteIneligibleReason = (complaint) => {
     if (!complaint) return '';
-    if (complaint.status === 'Assigned' || complaint.assigned_worker_id) {
-      return 'A technician has already been assigned.';
-    }
-    if (complaint.status === 'In Progress') {
-      return 'Work is actively in progress.';
-    }
-    if (complaint.status === 'Awaiting Verification') {
-      return 'Work is awaiting verification.';
-    }
     if (complaint.status === 'Resolved') {
-      return 'Complaint is officially resolved.';
+      return 'Complaint is officially resolved as completed municipal work.';
     }
-    return 'Work has already commenced.';
+    return '';
   };
 
   // Delete My Complaint (Permanent Database Removal)
   const promptDelete = (complaint) => {
     setActionFeedback(null);
     setDeleteConfirmTarget(complaint);
+    setModalMode('delete');
+    setCancelReasonCategory('Issue already resolved / fixed');
+    setCancelNotes('');
+    setCancelProofFile(null);
+    setCancelProofPreview(null);
   };
 
   const executeDeleteComplaint = async (target) => {
@@ -519,19 +804,30 @@ export default function CitizenDashboard() {
     }
   };
 
-  const handleRequestCancellation = async (target) => {
+  const handleRequestCancellation = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    const target = deleteConfirmTarget;
     if (!target) return;
     const identifier = target.complaint_code || target.id;
     setCancelling(true);
     setActionFeedback(null);
     try {
+      const formData = new FormData();
+      const combinedReason = cancelNotes.trim()
+        ? `${cancelReasonCategory}: ${cancelNotes.trim()}`
+        : cancelReasonCategory;
+      formData.append('reason', combinedReason);
+      formData.append('notes', cancelNotes.trim());
+      if (cancelProofFile) {
+        formData.append('proof', cancelProofFile);
+      }
+
       const res = await fetch(`${API_BASE}/citizen/complaints/${encodeURIComponent(identifier)}/cancel-request`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`
         },
-        body: JSON.stringify({ reason: 'Submitted by mistake / no longer required' })
+        body: formData
       });
       const data = await res.json();
       if (!res.ok) {
@@ -542,7 +838,7 @@ export default function CitizenDashboard() {
       } else {
         setActionFeedback({
           type: 'success',
-          message: data.message || `Cancellation request for ${target.complaint_code} has been logged and submitted.`
+          message: data.message || `Complaint ${target.complaint_code} was successfully cancelled.`
         });
         setDeleteConfirmTarget(null);
         loadComplaints();
@@ -743,23 +1039,44 @@ export default function CitizenDashboard() {
   const getStatusBadge = (status) => {
     switch (status) {
       case 'Submitted':
-        return <span className="bg-slate-100 text-slate-700 text-xs font-bold px-2.5 py-1 rounded-full border border-slate-200">Submitted</span>;
+        return <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-slate-100 text-slate-700 text-xs font-bold px-2.5 py-1 rounded-full border border-slate-200">Submitted</span>;
       case 'Under Review':
-        return <span className="bg-blue-50 text-civicblue text-xs font-bold px-2.5 py-1 rounded-full border border-blue-200">Under Review</span>;
+        return <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-blue-50 text-civicblue text-xs font-bold px-2.5 py-1 rounded-full border border-blue-200">Under Review</span>;
       case 'Assigned':
-        return <span className="bg-indigo-50 text-indigo-700 text-xs font-bold px-2.5 py-1 rounded-full border border-indigo-200">Crew Assigned</span>;
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-indigo-50 text-indigo-700 text-xs font-bold px-3 py-1 rounded-full border border-indigo-200 shadow-2xs">
+            <span className="w-1.5 h-1.5 rounded-full bg-indigo-600"></span>
+            <span>Crew Assigned</span>
+          </span>
+        );
       case 'In Progress':
-        return <span className="bg-amber-50 text-amber-700 text-xs font-bold px-2.5 py-1 rounded-full border border-amber-200 animate-pulse">In Progress</span>;
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-amber-50 text-amber-700 text-xs font-bold px-2.5 py-1 rounded-full border border-amber-200 animate-pulse">
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-600"></span>
+            <span>In Progress</span>
+          </span>
+        );
       case 'Blocked':
-        return <span className="bg-red-50 text-red-700 text-xs font-bold px-2.5 py-1 rounded-full border border-red-200">Blocked</span>;
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-red-100 text-red-800 text-xs font-bold px-2.5 py-1 rounded-full border border-red-300">
+            <span className="w-1.5 h-1.5 rounded-full bg-red-600"></span>
+            <span>⛔ Blocked</span>
+          </span>
+        );
+      case 'Cancelled':
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-slate-100 text-slate-700 text-xs font-bold px-2.5 py-1 rounded-full border border-slate-300">
+            <span>🚫 Cancelled</span>
+          </span>
+        );
       case 'Awaiting Verification':
-        return <span className="bg-purple-50 text-violetaccent text-xs font-bold px-2.5 py-1 rounded-full border border-purple-200">Awaiting Verification</span>;
+        return <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-purple-50 text-violetaccent text-xs font-bold px-2.5 py-1 rounded-full border border-purple-200">Awaiting Verification</span>;
       case 'Resolved':
-        return <span className="bg-emerald-50 text-emerald-700 text-xs font-bold px-2.5 py-1 rounded-full border border-emerald-200">✓ Resolved</span>;
+        return <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-emerald-50 text-emerald-700 text-xs font-bold px-2.5 py-1 rounded-full border border-emerald-200">✓ Resolved</span>;
       case 'Rejected':
-        return <span className="bg-rose-50 text-rose-700 text-xs font-bold px-2.5 py-1 rounded-full border border-rose-200">Rejected</span>;
+        return <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-rose-50 text-rose-700 text-xs font-bold px-2.5 py-1 rounded-full border border-rose-200">Rejected</span>;
       default:
-        return <span className="bg-gray-100 text-gray-700 text-xs font-bold px-2.5 py-1 rounded-full">{status}</span>;
+        return <span className="inline-flex items-center gap-1.5 whitespace-nowrap bg-gray-100 text-gray-700 text-xs font-bold px-2.5 py-1 rounded-full">{status}</span>;
     }
   };
 
@@ -922,8 +1239,10 @@ export default function CitizenDashboard() {
                 <option value="Under Review">Under Review</option>
                 <option value="Assigned">Assigned</option>
                 <option value="In Progress">In Progress</option>
+                <option value="Blocked">Blocked / On Hold</option>
                 <option value="Awaiting Verification">Awaiting Verification</option>
                 <option value="Resolved">Resolved</option>
+                <option value="Cancelled">Cancelled</option>
                 <option value="Rejected">Rejected</option>
               </select>
             </div>
@@ -990,23 +1309,23 @@ export default function CitizenDashboard() {
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-sm">
                 <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-mutedtext">
-                    <th className="py-3 px-4">Complaint ID</th>
-                    <th className="py-3 px-4">Category & Priority</th>
-                    <th className="py-3 px-4">Title & Location</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4">Submitted Date</th>
-                    <th className="py-3 px-4">Target Deadline</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-bold uppercase tracking-wider text-mutedtext">
+                    <th className="py-3 px-4 whitespace-nowrap">Complaint ID</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Category & Priority</th>
+                    <th className="py-3 px-4 min-w-[240px] max-w-[340px]">Title & Location</th>
+                    <th className="py-3 px-4 whitespace-nowrap min-w-[140px]">Status</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Submitted Date</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Target Deadline</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {complaints.map((c) => (
                     <tr key={c.id} className="hover:bg-blue-50/30 transition-colors">
-                      <td className="py-3.5 px-4 font-mono font-bold text-civicblue">
+                      <td className="py-3.5 px-4 font-mono font-bold text-civicblue whitespace-nowrap align-top">
                         {c.complaint_code}
                       </td>
-                      <td className="py-3.5 px-4">
+                      <td className="py-3.5 px-4 whitespace-nowrap align-top">
                         <div className="font-semibold text-deepnavy text-xs">{c.category}</div>
                         <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
                           <span className={`inline-block text-[10px] font-bold px-1.5 py-0.5 rounded ${
@@ -1024,14 +1343,30 @@ export default function CitizenDashboard() {
                           )}
                         </div>
                       </td>
-                      <td className="py-3.5 px-4 max-w-xs">
-                        <div className="font-bold text-maintext truncate">{c.title}</div>
-                        <div className="text-xs text-mutedtext flex items-center gap-1 mt-0.5">
-                          <span>📍</span>
-                          <span className="truncate">{c.location}</span>
-                        </div>
+                      <td className="py-3.5 px-4 min-w-[240px] max-w-[340px] align-top">
+                        <div className="font-bold text-maintext leading-snug">{c.title}</div>
+                        {c.latitude && c.longitude ? (
+                          <a
+                            href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                              `${c.location || ''} ${c.latitude},${c.longitude}`.trim()
+                            )}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs text-teal-700 hover:text-teal-950 hover:underline flex items-start gap-1.5 mt-1 cursor-pointer"
+                            title="Open direct pin on Google Maps"
+                          >
+                            <span className="shrink-0 text-xs mt-0.5">📍</span>
+                            <span className="leading-relaxed break-words">{c.location}</span>
+                            <span className="text-[10px] shrink-0 font-normal mt-0.5">↗</span>
+                          </a>
+                        ) : (
+                          <div className="text-xs text-mutedtext flex items-start gap-1.5 mt-1">
+                            <span className="shrink-0 text-xs mt-0.5">📍</span>
+                            <span className="leading-relaxed break-words">{c.location}</span>
+                          </div>
+                        )}
                       </td>
-                      <td className="py-3.5 px-4">
+                      <td className="py-3.5 px-4 whitespace-nowrap align-top min-w-[140px]">
                         {getStatusBadge(c.status)}
                         {c.is_overdue === 1 && (
                           <span className="block mt-1 text-[10px] font-bold text-red-600 bg-red-50 border border-red-200 px-1.5 py-0.5 rounded w-max">
@@ -1039,14 +1374,14 @@ export default function CitizenDashboard() {
                           </span>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 text-xs text-slate-600">
+                      <td className="py-3.5 px-4 text-xs text-slate-600 whitespace-nowrap align-top">
                         {c.formatted_submitted || c.created_at}
                       </td>
-                      <td className="py-3.5 px-4 text-xs">
+                      <td className="py-3.5 px-4 text-xs whitespace-nowrap align-top">
                         {c.formatted_deadline || 'Awaiting Admin Review'}
                       </td>
-                      <td className="py-3.5 px-4 text-right">
-                        <div className="flex items-center justify-end gap-2 flex-wrap">
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap align-top">
+                        <div className="flex items-center justify-end gap-2">
                           <button
                             onClick={() => openDetails(c.id)}
                             className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-civicblue font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap"
@@ -1158,56 +1493,326 @@ export default function CitizenDashboard() {
                 />
               </div>
 
-              {/* Location / Landmark Address with Real-Time Device Location Detection */}
-              <div className="space-y-2">
+              {/* Location Hierarchy: State -> District -> City -> Street (All Recommendation Selected) */}
+              <div ref={locationHierarchyContainerRef} className="space-y-3 p-4 rounded-2xl bg-slate-50/80 border border-slate-200">
                 <div className="flex items-center justify-between">
                   <label className="block text-xs font-bold uppercase tracking-wider text-deepnavy">
-                    Location / Landmark Address *
+                    Incident Location * (State, District, City & Street)
                   </label>
-                  {formData.location_capture_method === 'GPS' && detectedCoords && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                      <span>📍</span>
-                      <span>GPS Verified</span>
-                      {formData.location_accuracy && <span className="text-emerald-600 font-normal">±{formData.location_accuracy}m</span>}
+                  {isStreetVerified && isCityVerified && isDistrictVerified && isStateVerified ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200 shadow-2xs">
+                      <span>✓</span>
+                      <span>Verified Address</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                      <span>⚠️</span>
+                      <span>Select Recommendations</span>
                     </span>
                   )}
                 </div>
 
-                {/* Primary Address Input */}
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                    <span>📍</span>
+                {/* Row 1: State & District */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* 1. State */}
+                  <div className="relative">
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      1. State *
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        placeholder="Select State..."
+                        value={locState}
+                        onChange={(e) => {
+                          setLocState(e.target.value);
+                          setIsStateVerified(false);
+                          setShowStateDropdown(true);
+                        }}
+                        onFocus={() => setShowStateDropdown(true)}
+                        className={`w-full px-3 py-2 text-xs rounded-xl border bg-white shadow-2xs ${
+                          isStateVerified ? 'border-emerald-300 font-semibold text-emerald-800' : 'border-slate-300'
+                        }`}
+                      />
+                      {locState && (
+                        <button
+                          type="button"
+                          onClick={() => { setLocState(''); setIsStateVerified(false); setShowStateDropdown(true); }}
+                          className="absolute right-2 top-2 text-slate-400 hover:text-slate-600 text-xs"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                    {showStateDropdown && (
+                      <div className="absolute z-50 left-0 right-0 top-full mt-1 bg-white rounded-xl shadow-xl border border-slate-200 max-h-48 overflow-y-auto divide-y divide-slate-100">
+                        {(stateList.length > 0 ? stateList : ['Tamil Nadu', 'Kerala', 'Karnataka', 'Andhra Pradesh', 'Maharashtra', 'Delhi'])
+                          .filter(s => !locState || s.toLowerCase().includes(locState.toLowerCase()))
+                          .map((s, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => handleSelectState(s)}
+                              className="w-full text-left px-3 py-2 text-xs hover:bg-teal-50 flex items-center justify-between cursor-pointer"
+                            >
+                              <span>{s}</span>
+                              {locState === s && <span className="text-emerald-600 font-bold">✓</span>}
+                            </button>
+                          ))}
+                      </div>
+                    )}
                   </div>
-                  <input
-                    type="text"
-                    required
-                    id="complaint-location-input"
-                    placeholder="Enter landmark address or detect your current location"
-                    value={formData.location}
-                    onChange={(e) => {
-                      setUserEditedAddress(true);
-                      setFormData({ ...formData, location: e.target.value });
-                    }}
-                    className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-tealaccent bg-white shadow-2xs"
-                  />
-                  {formData.location && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormData({ ...formData, location: '' });
-                        setUserEditedAddress(true);
+
+                  {/* 2. District */}
+                  <div className="relative">
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      2. District *
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        placeholder={locState ? `Select District in ${locState}` : 'Choose State First'}
+                        disabled={!locState}
+                        value={locDistrict}
+                        onChange={(e) => {
+                          setLocDistrict(e.target.value);
+                          setIsDistrictVerified(false);
+                          setShowDistrictDropdown(true);
+                        }}
+                        onFocus={() => setShowDistrictDropdown(true)}
+                        className={`w-full px-3 py-2 text-xs rounded-xl border bg-white shadow-2xs disabled:bg-slate-100 ${
+                          isDistrictVerified ? 'border-emerald-300 font-semibold text-emerald-800' : 'border-slate-300'
+                        }`}
+                      />
+                      {locDistrict && (
+                        <button
+                          type="button"
+                          onClick={() => { setLocDistrict(''); setIsDistrictVerified(false); setShowDistrictDropdown(true); }}
+                          className="absolute right-2 top-2 text-slate-400 hover:text-slate-600 text-xs"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                    {showDistrictDropdown && locState && (
+                      <div className="absolute z-50 left-0 right-0 top-full mt-1 bg-white rounded-xl shadow-xl border border-slate-200 max-h-48 overflow-y-auto divide-y divide-slate-100">
+                        {districtList
+                          .filter(d => !locDistrict || d.toLowerCase().includes(locDistrict.toLowerCase()))
+                          .map((d, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => handleSelectDistrict(d)}
+                              className="w-full text-left px-3 py-2 text-xs hover:bg-teal-50 flex items-center justify-between cursor-pointer"
+                            >
+                              <span>{d}</span>
+                              {locDistrict === d && <span className="text-emerald-600 font-bold">✓</span>}
+                            </button>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Row 2: City / Town / Area (Filtered by District) */}
+                <div className="relative">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    3. City / Town / Area * (in {locDistrict || 'Selected District'})
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      placeholder={locDistrict ? `Select or search City / Town in ${locDistrict}...` : 'Choose District First'}
+                      disabled={!locDistrict}
+                      value={locCity}
+                      onChange={(e) => {
+                        setLocCity(e.target.value);
+                        setIsCityVerified(false);
+                        setShowCityDropdown(true);
                       }}
-                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 text-xs"
-                      title="Clear address text"
-                    >
-                      ✕
-                    </button>
+                      onFocus={() => setShowCityDropdown(true)}
+                      className={`w-full px-3.5 py-2 text-xs rounded-xl border bg-white shadow-2xs disabled:bg-slate-100 ${
+                        isCityVerified ? 'border-emerald-300 font-semibold text-emerald-800' : 'border-slate-300'
+                      }`}
+                    />
+                    {locCity && (
+                      <button
+                        type="button"
+                        onClick={() => { setLocCity(''); setIsCityVerified(false); setShowCityDropdown(true); }}
+                        className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 text-xs"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                  {showCityDropdown && locDistrict && (
+                    <div className="absolute z-50 left-0 right-0 top-full mt-1 bg-white rounded-xl shadow-xl border border-slate-200 max-h-48 overflow-y-auto divide-y divide-slate-100">
+                      {cityList
+                        .filter(c => !locCity || c.toLowerCase().includes(locCity.toLowerCase()))
+                        .map((c, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => handleSelectCity(c)}
+                            className="w-full text-left px-3.5 py-2 text-xs hover:bg-teal-50 flex items-center justify-between cursor-pointer"
+                          >
+                            <span className="font-medium text-slate-800">{c}</span>
+                            {locCity === c && <span className="text-emerald-600 font-bold">✓ Selected</span>}
+                          </button>
+                        ))}
+                    </div>
                   )}
                 </div>
 
-                {/* GPS Action Controls (Option A & Option B) */}
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  {/* Option A: Use My Current Location */}
+                {/* Row 3: Street / Locality / Nagar (DEDICATED FULL-WIDTH LONG INPUT BOX) */}
+                <div ref={streetContainerRef} className="relative w-full pt-1">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-bold text-deepnavy">
+                      4. Street / Locality / Nagar * (All Streets strictly in {locCity || locDistrict || 'Selected Area'})
+                    </label>
+                    {isStreetVerified ? (
+                      <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                        ✓ Street Matched
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-mutedtext">
+                        Type to search real streets in {locCity || locDistrict || 'selected city'}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="relative w-full">
+                    <input
+                      type="text"
+                      placeholder={
+                        locDistrict
+                          ? `Type street, nagar, road, or colony in ${locCity || locDistrict} (e.g. muthtamil nagar, 80 feet road)...`
+                          : 'Please choose District and City first'
+                      }
+                      disabled={!locDistrict}
+                      value={locStreet}
+                      onChange={(e) => handleStreetInputChange(e.target.value)}
+                      onFocus={() => {
+                        if (streetSuggestions.length > 0) setShowStreetDropdown(true);
+                      }}
+                      className={`w-full pl-9 pr-9 py-2.5 text-sm rounded-xl border bg-white shadow-xs transition-all ${
+                        isStreetVerified
+                          ? 'border-emerald-400 bg-emerald-50/20 font-semibold text-emerald-900 ring-1 ring-emerald-300'
+                          : 'border-slate-300 hover:border-slate-400 focus:border-tealaccent focus:ring-2 focus:ring-tealaccent/20'
+                      } disabled:bg-slate-100 disabled:cursor-not-allowed`}
+                    />
+                    <div className="absolute left-3 top-3 pointer-events-none text-slate-400 text-sm">
+                      {isSearchingStreets ? (
+                        <svg className="animate-spin h-4 w-4 text-tealaccent" fill="none" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                      ) : (
+                        <span>🛣️</span>
+                      )}
+                    </div>
+                    {locStreet && (
+                      <button
+                        type="button"
+                        onClick={() => { setLocStreet(''); setIsStreetVerified(false); }}
+                        className="absolute right-3 top-3 text-slate-400 hover:text-slate-600 text-sm cursor-pointer"
+                        title="Clear street input"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Recommendation Dropdown - Spacious, Clear, Full Width, Full Address Readable */}
+                  {showStreetDropdown && (
+                    <div className="absolute z-50 left-0 right-0 top-full mt-1.5 bg-white rounded-2xl shadow-2xl border border-slate-200 max-h-64 overflow-y-auto divide-y divide-slate-100">
+                      {isSearchingStreets && streetSuggestions.length === 0 && (
+                        <div className="p-4 text-center text-xs text-mutedtext flex items-center justify-center gap-2">
+                          <svg className="animate-spin h-4 w-4 text-tealaccent" fill="none" viewBox="0 0 24 24">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                          </svg>
+                          <span>Searching all streets in {locCity || locDistrict}...</span>
+                        </div>
+                      )}
+                      {streetSuggestions.map((item, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleSelectStreetSuggestion(item)}
+                          className="w-full text-left p-3 hover:bg-teal-50 flex items-start gap-3 cursor-pointer group transition-colors"
+                        >
+                          <span className="text-base text-tealaccent mt-0.5 shrink-0">📍</span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-bold text-deepnavy group-hover:text-tealaccent break-words">
+                              {item.name}
+                            </div>
+                            <div className="text-xs text-slate-600 break-words mt-0.5 leading-snug">
+                              {item.display_name}
+                            </div>
+                            {item.city && (
+                              <div className="text-[11px] text-teal-700 font-semibold mt-1">
+                                📌 {item.city}, {item.district}
+                              </div>
+                            )}
+                          </div>
+                          <span className="shrink-0 text-xs font-bold px-2.5 py-1 rounded-lg bg-tealaccent text-white shadow-2xs group-hover:bg-emerald-600 transition-colors">
+                            Select Street
+                          </span>
+                        </button>
+                      ))}
+                      {!isSearchingStreets && streetSuggestions.length === 0 && locStreet && locStreet.length >= 2 && (
+                        <div className="p-4 text-center text-xs text-amber-800 bg-amber-50 rounded-b-2xl">
+                          No matching street found in <strong>{locCity || locDistrict}</strong> for "{locStreet}". Try typing part of the street, nagar, or road name.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Full Verified Address Display Box with Direct Google Maps View Link */}
+                {isStreetVerified && formData.location && (
+                  <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs shadow-2xs space-y-2 animate-fade-in">
+                    <div className="flex items-start gap-2">
+                      <span className="text-emerald-600 font-bold text-base leading-none mt-0.5 shrink-0">✓</span>
+                      <div className="flex-1 break-words">
+                        <span className="font-bold text-emerald-950">Full Verified Address: </span>
+                        <span className="text-emerald-900 font-medium">{formData.location}</span>
+                      </div>
+                    </div>
+                    {formData.latitude && formData.longitude && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-emerald-200/70 text-[11px]">
+                        <span className="text-emerald-700 font-mono">
+                          Exact Coordinates: {parseFloat(formData.latitude).toFixed(5)}, {parseFloat(formData.longitude).toFixed(5)}
+                        </span>
+                        <a
+                          href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(formData.location)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-bold text-teal-800 hover:text-teal-950 hover:underline bg-white px-3 py-1 rounded-lg border border-emerald-300 shadow-2xs transition-all hover:scale-102 cursor-pointer"
+                          title="Open exact street address on Google Maps"
+                        >
+                          <span>🗺️</span>
+                          <span>View Direct Pin on Google Maps</span>
+                          <span className="text-[10px]">↗</span>
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Validation Notice when any tier is unselected */}
+                {(!isStateVerified || !isDistrictVerified || !isCityVerified || !isStreetVerified) && (
+                  <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center gap-1.5">
+                    <span className="text-amber-600 font-bold shrink-0">⚠️</span>
+                    <span>
+                      Please select <strong>State</strong>, <strong>District</strong>, <strong>City</strong>, and <strong>Street</strong> from the recommendations above.
+                    </span>
+                  </div>
+                )}
+
+                {/* GPS Controls Row */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/60">
                   <button
                     type="button"
                     id="btn-use-current-location"
@@ -1221,108 +1826,37 @@ export default function CitizenDashboard() {
                           <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
                           <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                         </svg>
-                        <span>Detecting Location...</span>
+                        <span>Detecting GPS Location...</span>
                       </>
                     ) : (
                       <>
                         <span>📍</span>
-                        <span>Use My Current Location</span>
+                        <span>Auto-Fill with My Current GPS Location</span>
                       </>
                     )}
                   </button>
 
-                  {/* Optional Continuous Live Tracking Mode */}
-                  <button
-                    type="button"
-                    id="btn-toggle-live-tracking"
-                    onClick={handleToggleLiveTracking}
-                    disabled={locating}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-colors cursor-pointer ${
-                      isLiveTracking 
-                        ? 'bg-red-50 hover:bg-red-100 text-red-700 border-red-300' 
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
-                    }`}
-                  >
-                    {isLiveTracking ? (
-                      <>
-                        <span className="relative flex h-2 w-2">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
-                          <span className="relative inline-flex rounded-full h-2 w-2 bg-red-600"></span>
-                        </span>
-                        <span>Stop Tracking</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>📡</span>
-                        <span>Live Tracking Mode</span>
-                      </>
-                    )}
-                  </button>
-
-                  {/* Clear GPS Coordinates Button if currently set */}
                   {detectedCoords && (
                     <button
                       type="button"
                       onClick={handleClearGps}
-                      className="text-[11px] text-slate-500 hover:text-slate-700 underline ml-auto cursor-pointer"
+                      className="text-[11px] text-slate-500 hover:text-slate-700 underline cursor-pointer"
                     >
-                      Reset to Manual
+                      Reset Location
                     </button>
                   )}
                 </div>
 
-                {/* Status & Feedback Banners */}
-                {locating && (
-                  <div className="p-2.5 rounded-xl bg-teal-50 border border-teal-200 text-teal-800 text-xs flex items-center gap-2 animate-pulse">
-                    <svg className="animate-spin h-4 w-4 text-teal-700 shrink-0" fill="none" viewBox="0 0 24 24">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                    </svg>
-                    <span>Acquiring GPS fix and looking up street address...</span>
-                  </div>
-                )}
-
-                {isLiveTracking && (
-                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <span className="relative flex h-2.5 w-2.5">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-600"></span>
-                      </span>
-                      <span><strong>Continuous GPS active:</strong> Address will refresh automatically as you move.</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={stopLiveTracking}
-                      className="text-xs font-bold text-red-600 hover:text-red-800 underline ml-2 cursor-pointer"
-                    >
-                      Stop
-                    </button>
-                  </div>
-                )}
-
-                {locationError && (
-                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2">
-                      <span className="text-amber-600 font-bold">⚠️</span>
-                      <span>{locationError}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleDetectCurrentLocation}
-                      className="shrink-0 px-2.5 py-1 bg-amber-200 hover:bg-amber-300 text-amber-900 rounded-lg font-bold text-[11px] transition-colors cursor-pointer"
-                    >
-                      Retry GPS
-                    </button>
-                  </div>
-                )}
-
                 {locationSuccess && !locationError && !locating && (
-                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center justify-between">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-emerald-600 font-bold">✓</span>
-                      <span>Location detected and address populated. You can edit this address before submitting.</span>
-                    </div>
+                  <div className="p-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-1.5">
+                    <span className="text-emerald-600 font-bold">✓</span>
+                    <span>GPS location resolved and matched to State, District, City, and Street.</span>
+                  </div>
+                )}
+                {locationError && (
+                  <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center gap-1.5">
+                    <span className="text-amber-600 font-bold">⚠️</span>
+                    <span>{locationError}</span>
                   </div>
                 )}
               </div>
@@ -1340,33 +1874,68 @@ export default function CitizenDashboard() {
                 ></textarea>
               </div>
 
-              {/* Photo Upload with Instant Preview & Remove */}
+              {/* Photo Evidence Upload Box (Up to 5 images) */}
               <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-deepnavy mb-1">
-                  Photo Evidence (Recommended)
-                </label>
-                
-                {photoPreview ? (
-                  <div className="relative rounded-2xl overflow-hidden border border-slate-200 h-44 bg-slate-50">
-                    <img src={photoPreview} alt="Preview" className="w-full h-full object-cover" />
-                    <button
-                      type="button"
-                      onClick={() => { setPhotoFile(null); setPhotoPreview(null); }}
-                      className="absolute top-2 right-2 bg-red-600 hover:bg-red-700 text-white text-xs px-2.5 py-1 rounded-lg shadow-sm"
-                    >
-                      ✕ Remove Photo
-                    </button>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-deepnavy">
+                    Photo Evidence (Optional, Up to 5)
+                  </label>
+                  <span className={`text-[11px] font-bold ${
+                    photoPreviews.length >= 5 ? 'text-amber-600' : 'text-tealaccent'
+                  }`}>
+                    {photoPreviews.length} / 5 Photos Attached
+                  </span>
+                </div>
+
+                {/* Previews Grid */}
+                {photoPreviews.length > 0 && (
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5 mb-3">
+                    {photoPreviews.map((previewUrl, idx) => (
+                      <div key={idx} className="relative group rounded-xl overflow-hidden border border-slate-200 aspect-square bg-slate-100 shadow-2xs">
+                        <img
+                          src={previewUrl}
+                          alt={`Attachment ${idx + 1}`}
+                          className="w-full h-full object-cover"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePhoto(idx)}
+                          className="absolute top-1 right-1 w-5 h-5 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center text-[10px] font-bold shadow-sm transition-transform hover:scale-110 cursor-pointer"
+                          title="Remove photo"
+                        >
+                          ✕
+                        </button>
+                        <span className="absolute bottom-1 left-1 bg-black/60 text-white text-[9px] font-bold px-1 py-0.5 rounded">
+                          #{idx + 1}
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                ) : (
-                  <label className="border-2 border-dashed border-slate-300 hover:border-tealaccent rounded-2xl p-6 flex flex-col items-center justify-center cursor-pointer bg-slate-50 hover:bg-teal-50/20 transition-all">
-                    <svg className="w-8 h-8 text-slate-400 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                )}
+
+                {/* Upload Button / Dropzone (if less than 5) */}
+                {photoPreviews.length < 5 ? (
+                  <label className="border-2 border-dashed border-slate-300 hover:border-tealaccent rounded-2xl p-4 flex flex-col items-center justify-center cursor-pointer bg-slate-50 hover:bg-teal-50/20 transition-all">
+                    <svg className="w-7 h-7 text-slate-400 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
                     </svg>
-                    <span className="text-xs font-bold text-tealaccent">Click to upload photo evidence</span>
-                    <span className="text-[11px] text-mutedtext mt-0.5">JPEG, PNG, WebP or GIF up to 10MB</span>
-                    <input type="file" accept="image/*" onChange={handlePhotoChange} className="hidden" />
+                    <span className="text-xs font-bold text-tealaccent">
+                      {photoPreviews.length === 0 ? 'Click to select up to 5 photos' : `+ Add more photos (${5 - photoPreviews.length} remaining)`}
+                    </span>
+                    <span className="text-[11px] text-mutedtext mt-0.5">JPEG, PNG, WebP up to 10MB each</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handlePhotosChange}
+                      className="hidden"
+                    />
                   </label>
+                ) : (
+                  <div className="p-2.5 rounded-xl bg-slate-100 text-slate-600 text-xs text-center font-medium">
+                    Maximum limit of 5 photos reached. Remove a photo above if you wish to replace it.
+                  </div>
                 )}
               </div>
 
@@ -1436,6 +2005,39 @@ export default function CitizenDashboard() {
                 </div>
               </div>
 
+              {/* Blocked or Cancelled Notice Alert */}
+              {selectedComplaint.status === 'Blocked' && (
+                <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-950">
+                  <div className="font-bold flex items-center gap-2 text-red-700 text-sm">
+                    <span>⛔</span>
+                    <span>Field Operation Blocked / On Hold</span>
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-800 leading-relaxed">
+                    <strong>Reported Reason:</strong> {selectedComplaint.blocked_reason || 'Site obstruction / fake complaint reported by technician.'}
+                  </p>
+                </div>
+              )}
+
+              {selectedComplaint.status === 'Cancelled' && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
+                  <div className="font-bold flex items-center gap-2 text-amber-800 text-sm">
+                    <span>🚫</span>
+                    <span>Complaint Cancelled by Citizen</span>
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-800 leading-relaxed">
+                    <strong>Cancellation Reason:</strong> {selectedComplaint.cancellation_reason || 'Cancelled'}
+                  </p>
+                  {resolveMediaUrl(selectedComplaint.cancellation_proof_url) && (
+                    <div className="mt-2.5">
+                      <span className="block font-bold text-amber-900 text-[11px] mb-1">Attached Valid Proof:</span>
+                      <a href={resolveMediaUrl(selectedComplaint.cancellation_proof_url)} target="_blank" rel="noopener noreferrer" className="block max-w-xs rounded-xl overflow-hidden border border-amber-300">
+                        <img src={resolveMediaUrl(selectedComplaint.cancellation_proof_url)} alt="Cancellation Proof" className="w-full h-36 object-cover" />
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Location Card with Map Link */}
               <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs">
                 <div className="flex items-start justify-between gap-3">
@@ -1450,18 +2052,21 @@ export default function CitizenDashboard() {
                       </p>
                     </div>
                   </div>
-                  {selectedComplaint.latitude && selectedComplaint.longitude && (
-                    <a
-                      href={`https://www.openstreetmap.org/?mlat=${selectedComplaint.latitude}&mlon=${selectedComplaint.longitude}#map=17/${selectedComplaint.latitude}/${selectedComplaint.longitude}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="shrink-0 px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-bold flex items-center gap-1 transition-colors"
-                      title="Open in OpenStreetMap"
-                    >
-                      <span>🗺️</span>
-                      <span>Map View</span>
-                    </a>
-                  )}
+                  {/* Direct Map View Button - opens Google Maps to exact pin */}
+                  <a
+                    href={
+                      selectedComplaint.latitude && selectedComplaint.longitude
+                        ? `https://www.google.com/maps/search/?api=1&query=${selectedComplaint.latitude},${selectedComplaint.longitude}`
+                        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(selectedComplaint.location)}`
+                    }
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-xs font-bold flex items-center gap-1.5 transition-colors shadow-2xs hover:shadow-xs cursor-pointer"
+                    title="Open exact location in Google Maps"
+                  >
+                    <span>🗺️</span>
+                    <span>Map View</span>
+                  </a>
                 </div>
                 {selectedComplaint.location_capture_method === 'GPS' && (
                   <div className="mt-2 pt-2 border-t border-slate-200/60 flex items-center gap-2 text-[11px] text-emerald-700">
@@ -1471,30 +2076,85 @@ export default function CitizenDashboard() {
                     )}
                   </div>
                 )}
-              </div>
-
-              {/* Photos Gallery (Before & After Proof) */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {resolveMediaUrl(selectedComplaint.photo_url) && (
-                  <div>
-                    <span className="text-xs font-bold text-deepnavy block mb-1">Citizen Reported Photo:</span>
-                    <img 
-                      src={resolveMediaUrl(selectedComplaint.photo_url)} 
-                      alt="Reported Issue" 
-                      className="w-full h-44 object-cover rounded-xl border border-slate-200 shadow-xs" 
-                    />
+                {selectedComplaint.latitude && selectedComplaint.longitude && (
+                  <div className="mt-1 text-[11px] text-slate-500 font-mono">
+                    Coords: {Number(selectedComplaint.latitude).toFixed(6)}, {Number(selectedComplaint.longitude).toFixed(6)}
                   </div>
                 )}
+              </div>
+
+              {/* Photos Gallery (Citizen Reported & Field Proof) */}
+              <div className="space-y-4">
+                {/* Citizen Reported Photos (supports up to 5) */}
+                {(() => {
+                  const photos = Array.isArray(selectedComplaint.photo_urls) && selectedComplaint.photo_urls.length > 0
+                    ? selectedComplaint.photo_urls
+                    : (selectedComplaint.photo_url ? [selectedComplaint.photo_url] : []);
+                  
+                  if (photos.length === 0) return null;
+
+                  return (
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-xs font-bold text-deepnavy">
+                          Citizen Photo Evidence ({photos.length} photo{photos.length > 1 ? 's' : ''}):
+                        </span>
+                        <span className="text-[11px] text-mutedtext">Click any photo to view full size</span>
+                      </div>
+                      <div className={`grid gap-3 ${
+                        photos.length === 1 ? 'grid-cols-1 max-w-sm' :
+                        photos.length === 2 ? 'grid-cols-2' :
+                        photos.length === 3 ? 'grid-cols-3' :
+                        photos.length === 4 ? 'grid-cols-2 sm:grid-cols-4' :
+                        'grid-cols-2 sm:grid-cols-3 md:grid-cols-5'
+                      }`}>
+                        {photos.map((pUrl, pIdx) => {
+                          const resolved = resolveMediaUrl(pUrl);
+                          if (!resolved) return null;
+                          return (
+                            <a
+                              key={pIdx}
+                              href={resolved}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="group relative rounded-xl overflow-hidden border border-slate-200 shadow-2xs aspect-video sm:aspect-square bg-slate-100 block"
+                              title="Click to view full photo in new tab"
+                            >
+                              <img
+                                src={resolved}
+                                alt={`Citizen Evidence #${pIdx + 1}`}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                              />
+                              <span className="absolute bottom-1 right-1 bg-black/60 text-white text-[10px] font-bold px-1.5 py-0.5 rounded opacity-90">
+                                #{pIdx + 1} 🔍
+                              </span>
+                            </a>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Field Technician Resolution Proof */}
                 {resolveMediaUrl(selectedComplaint.proof_url) && (
                   <div>
-                    <span className="text-xs font-bold text-emerald-700 block mb-1">✓ Verified Field Proof:</span>
-                    <img 
-                      src={resolveMediaUrl(selectedComplaint.proof_url)} 
-                      alt="Resolved Proof" 
-                      className="w-full h-44 object-cover rounded-xl border border-emerald-300 shadow-xs" 
-                    />
+                    <span className="text-xs font-bold text-emerald-700 block mb-1.5">✓ Verified Field Proof:</span>
+                    <a
+                      href={resolveMediaUrl(selectedComplaint.proof_url)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="block group rounded-xl overflow-hidden border border-emerald-300 shadow-xs max-h-56 bg-slate-50"
+                      title="Click to view full resolution proof in new tab"
+                    >
+                      <img 
+                        src={resolveMediaUrl(selectedComplaint.proof_url)} 
+                        alt="Resolved Proof" 
+                        className="w-full h-44 object-cover group-hover:scale-105 transition-transform duration-200" 
+                      />
+                    </a>
                     {selectedComplaint.proof_notes && (
-                      <p className="text-xs text-slate-600 italic mt-1">
+                      <p className="text-xs text-slate-600 italic mt-1.5">
                         Technician note: {selectedComplaint.proof_notes}
                       </p>
                     )}
@@ -1895,11 +2555,15 @@ export default function CitizenDashboard() {
             <div className="p-6 bg-gradient-to-r from-red-500 to-rose-600 text-white flex justify-between items-center">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-white/20 flex items-center justify-center text-xl font-bold">
-                  🗑️
+                  {modalMode === 'delete' ? '🗑️' : '⚠️'}
                 </div>
                 <div>
-                  <h3 className="text-lg font-bold">Delete this complaint?</h3>
-                  <p className="text-xs text-red-100">Permanent Database Removal</p>
+                  <h3 className="text-lg font-bold">
+                    {modalMode === 'delete' ? 'Delete this complaint?' : 'Request / Confirm Cancellation'}
+                  </h3>
+                  <p className="text-xs text-red-100">
+                    {modalMode === 'delete' ? 'Permanent Removal from Active Queues' : 'Submit Official Reason & Valid Proof'}
+                  </p>
                 </div>
               </div>
               <button
@@ -1911,22 +2575,34 @@ export default function CitizenDashboard() {
               </button>
             </div>
 
-            <div className="p-6 space-y-4">
-              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200">
-                <p className="text-sm font-bold text-slate-800">
-                  Are you sure you want to delete this complaint? This action cannot be undone.
-                </p>
-                {isEligibleForDelete(deleteConfirmTarget) ? (
-                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    Submitted by mistake? This complaint will be permanently removed from your active registered issues and municipal resolution queues.
-                  </p>
-                ) : (
-                  <p className="text-xs text-amber-900 mt-2 leading-relaxed bg-amber-100/80 p-2.5 rounded-xl border border-amber-300">
-                    <strong>Municipal Policy Notice:</strong> This complaint is currently marked as <strong>{deleteConfirmTarget.status}</strong> ({getDeleteIneligibleReason(deleteConfirmTarget)}). Direct permanent deletion is restricted to preserve municipal audit records. You can submit an official cancellation request or contact municipal support.
-                  </p>
-                )}
-              </div>
+            {/* Modal Tabs: Delete vs Cancel with Valid Proof */}
+            <div className="flex border-b border-slate-200 bg-slate-50 px-6 pt-3">
+              <button
+                type="button"
+                onClick={() => setModalMode('delete')}
+                className={`pb-2.5 px-4 text-xs font-bold transition-all border-b-2 flex items-center gap-1.5 ${
+                  modalMode === 'delete'
+                    ? 'border-red-600 text-red-700 bg-white rounded-t-xl'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <span>🗑️ Delete Complaint</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalMode('cancel')}
+                className={`pb-2.5 px-4 text-xs font-bold transition-all border-b-2 flex items-center gap-1.5 ${
+                  modalMode === 'cancel'
+                    ? 'border-amber-600 text-amber-700 bg-white rounded-t-xl'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <span>⚠️ Cancel with Valid Proof</span>
+              </button>
+            </div>
 
+            <div className="p-6 space-y-4">
+              {/* Complaint Overview Card */}
               <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 text-xs space-y-1.5">
                 <div className="flex justify-between">
                   <span className="font-semibold text-slate-500">Complaint ID:</span>
@@ -1941,51 +2617,39 @@ export default function CitizenDashboard() {
                   <span className="font-medium text-slate-700">{deleteConfirmTarget.category}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="font-semibold text-slate-500">Status:</span>
+                  <span className="font-semibold text-slate-500">Current Status:</span>
                   <span className="font-medium text-slate-700">{deleteConfirmTarget.status}</span>
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  id="cancel-delete-btn"
-                  onClick={() => setDeleteConfirmTarget(null)}
-                  disabled={deleting || cancelling}
-                  className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
+              {/* MODE 1: PERMANENT DELETION */}
+              {modalMode === 'delete' && (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-red-50 border border-red-200">
+                    <p className="text-sm font-bold text-red-900">
+                      Permanently remove this complaint?
+                    </p>
+                    <p className="text-xs text-red-700 mt-1 leading-relaxed">
+                      This will permanently remove <strong>{deleteConfirmTarget.complaint_code}</strong> from the database and municipal queues. Any assigned technician will be notified and their active dispatch will be cleared. This action cannot be undone.
+                    </p>
+                  </div>
 
-                {isEligibleForDelete(deleteConfirmTarget) ? (
-                  <button
-                    type="button"
-                    id="confirm-delete-btn"
-                    onClick={handleConfirmDelete}
-                    disabled={deleting}
-                    className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 disabled:opacity-50 cursor-pointer"
-                  >
-                    {deleting ? (
-                      <>
-                        <svg className="animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none"></circle>
-                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
-                        </svg>
-                        <span>Deleting...</span>
-                      </>
-                    ) : (
-                      <span>Delete Complaint</span>
-                    )}
-                  </button>
-                ) : (
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-end gap-3 pt-2">
+                    <button
+                      type="button"
+                      id="cancel-delete-btn"
+                      onClick={() => setDeleteConfirmTarget(null)}
+                      disabled={deleting || cancelling}
+                      className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                    >
+                      Close
+                    </button>
                     <button
                       type="button"
                       id="confirm-delete-btn"
                       onClick={handleConfirmDelete}
-                      disabled={deleting || cancelling}
-                      className="px-3.5 py-2.5 rounded-xl bg-slate-200 hover:bg-red-600 hover:text-white text-slate-700 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
-                      title="Attempt deletion (backend policy check)"
+                      disabled={deleting}
+                      className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 disabled:opacity-50 cursor-pointer"
                     >
                       {deleting ? (
                         <>
@@ -1996,15 +2660,104 @@ export default function CitizenDashboard() {
                           <span>Deleting...</span>
                         </>
                       ) : (
-                        <span>Delete Complaint</span>
+                        <span>Delete Complaint Permanently</span>
                       )}
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {/* MODE 2: CANCELLATION REQUEST WITH VALID PROOF */}
+              {modalMode === 'cancel' && (
+                <form onSubmit={handleRequestCancellation} className="space-y-4">
+                  <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    <p className="font-bold">Official Cancellation Notice:</p>
+                    <p className="mt-0.5 leading-relaxed text-[11px] text-amber-800">
+                      Submit an official cancellation record with your verified reason and optional photo proof (e.g., issue resolved by community or submitted by mistake).
+                    </p>
+                  </div>
+
+                  {/* Reason Category */}
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-deepnavy mb-1">
+                      Cancellation Reason *
+                    </label>
+                    <select
+                      value={cancelReasonCategory}
+                      onChange={(e) => setCancelReasonCategory(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white font-medium focus:ring-2 focus:ring-amber-500"
+                      required
+                    >
+                      <option value="Issue already resolved / fixed">Issue already resolved / fixed</option>
+                      <option value="Submitted by mistake / duplicate complaint">Submitted by mistake / duplicate complaint</option>
+                      <option value="Wrong location or incorrect details">Wrong location or incorrect details</option>
+                      <option value="Work completed by local residents / self">Work completed by local residents / self</option>
+                      <option value="Spurious or invalid issue">Spurious or invalid issue</option>
+                      <option value="Other reason">Other reason</option>
+                    </select>
+                  </div>
+
+                  {/* Detailed Explanation / Notes */}
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-deepnavy mb-1">
+                      Detailed Notes / Explanation
+                    </label>
+                    <textarea
+                      rows="2"
+                      value={cancelNotes}
+                      onChange={(e) => setCancelNotes(e.target.value)}
+                      placeholder="Explain why you wish to cancel this ticket..."
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:ring-2 focus:ring-amber-500"
+                    ></textarea>
+                  </div>
+
+                  {/* Valid Proof Upload */}
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-deepnavy mb-1">
+                      Attach Valid Proof (Photo / Document)
+                    </label>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            setCancelProofFile(file);
+                            setCancelProofPreview(URL.createObjectURL(file));
+                          } else {
+                            setCancelProofFile(null);
+                            setCancelProofPreview(null);
+                          }
+                        }}
+                        className="text-xs text-slate-500 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-amber-100 file:text-amber-800 hover:file:bg-amber-200 cursor-pointer"
+                      />
+                      {cancelProofPreview && (
+                        <div className="w-12 h-12 rounded-xl overflow-hidden border border-slate-300 shadow-2xs shrink-0">
+                          <img src={cancelProofPreview} alt="Proof preview" className="w-full h-full object-cover" />
+                        </div>
+                      )}
+                    </div>
+                    <span className="block text-[10px] text-mutedtext mt-1">
+                      Upload photo showing current site condition or proof that issue is no longer present.
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-3 pt-2">
                     <button
                       type="button"
-                      id="request-cancel-btn"
-                      onClick={() => handleRequestCancellation(deleteConfirmTarget)}
+                      id="cancel-modal-btn"
+                      onClick={() => setDeleteConfirmTarget(null)}
                       disabled={cancelling || deleting}
-                      className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 disabled:opacity-50 cursor-pointer"
+                      className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="submit"
+                      id="request-cancel-btn"
+                      disabled={cancelling || deleting}
+                      className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 disabled:opacity-50 cursor-pointer"
                     >
                       {cancelling ? (
                         <>
@@ -2012,15 +2765,15 @@ export default function CitizenDashboard() {
                             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none"></circle>
                             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
                           </svg>
-                          <span>Requesting...</span>
+                          <span>Submitting Cancellation...</span>
                         </>
                       ) : (
-                        <span>Request Cancellation</span>
+                        <span>Submit Cancellation with Proof</span>
                       )}
                     </button>
                   </div>
-                )}
-              </div>
+                </form>
+              )}
             </div>
           </div>
         </div>

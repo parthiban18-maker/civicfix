@@ -17,7 +17,10 @@ export default function WorkerDashboard() {
   // Action Modals
   const [evidenceModalTask, setEvidenceModalTask] = useState(null);
   const [blockedModalTask, setBlockedModalTask] = useState(null);
+  const [blockedType, setBlockedType] = useState('Fake Complaint / Spurious (No issue found on site)');
   const [blockedReason, setBlockedReason] = useState('');
+  const [blockedFile, setBlockedFile] = useState(null);
+  const [blockedPreview, setBlockedPreview] = useState(null);
   const [proofFile, setProofFile] = useState(null);
   const [proofPreview, setProofPreview] = useState(null);
   const [proofNotes, setProofNotes] = useState('');
@@ -82,17 +85,30 @@ export default function WorkerDashboard() {
   // Submit Blocked Status
   const handleMarkBlocked = async (e) => {
     e.preventDefault();
-    if (!blockedReason.trim()) return alert('Enter reason why site is blocked');
+    const finalReason = blockedReason.trim()
+      ? `${blockedType}: ${blockedReason.trim()}`
+      : blockedType;
+
     setSubmitting(true);
     try {
+      const formData = new FormData();
+      formData.append('status', 'Blocked');
+      formData.append('blocked_reason', finalReason);
+      formData.append('notes', finalReason);
+      if (blockedFile) {
+        formData.append('proof', blockedFile);
+      }
+
       const res = await fetch(`${API_BASE}/worker/tasks/${blockedModalTask.id}/status`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ status: 'Blocked', blocked_reason: blockedReason.trim() })
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData
       });
       if (res.ok) {
         setBlockedModalTask(null);
         setBlockedReason('');
+        setBlockedFile(null);
+        setBlockedPreview(null);
         loadTasks();
       } else {
         const err = await res.json();
@@ -311,8 +327,25 @@ export default function WorkerDashboard() {
 
                   <p className="text-xs text-slate-600 mb-3">{task.description}</p>
 
-                  <div className="space-y-1.5 text-xs text-slate-600 bg-slate-50 p-3 rounded-2xl border border-slate-100 mb-4">
-                    <div><strong>📍 Location:</strong> {task.location}</div>
+                  <div className="space-y-2 text-xs text-slate-600 bg-slate-50 p-3.5 rounded-2xl border border-slate-100 mb-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-200/60">
+                      <div><strong className="text-deepnavy">📍 Location:</strong> {task.location}</div>
+                      <a
+                        href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                          (task.latitude && task.longitude)
+                            ? `${task.location || ''} ${task.latitude},${task.longitude}`.trim()
+                            : (task.location || '')
+                        )}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-xs font-bold inline-flex items-center gap-1 transition-colors shadow-2xs hover:shadow-xs cursor-pointer"
+                        title="Navigate to location on Google Maps"
+                      >
+                        <span>🗺️</span>
+                        <span>Google Maps</span>
+                        <span className="text-[10px]">↗</span>
+                      </a>
+                    </div>
                     <div><strong>📂 Category:</strong> {task.category}</div>
                     <div>
                       <strong>⏰ Deadline (IST):</strong>{' '}
@@ -330,27 +363,83 @@ export default function WorkerDashboard() {
                     )}
                   </div>
 
-                  {/* Citizen Photo Attachment */}
-                  {resolveMediaUrl(task.photo_url) && (
-                    <div className="mb-4">
-                      <span className="text-[11px] font-bold text-mutedtext block mb-1">Reported Condition:</span>
-                      <img 
-                        src={resolveMediaUrl(task.photo_url)} 
-                        alt="Problem" 
-                        className="w-full h-36 object-cover rounded-xl border border-slate-200 shadow-xs" 
-                      />
-                    </div>
-                  )}
+                  {/* Citizen Photo Attachments (All Attached Photos) */}
+                  {(() => {
+                    const allPhotos = (Array.isArray(task.photo_urls) && task.photo_urls.length > 0)
+                      ? task.photo_urls
+                      : (task.photo_url ? [task.photo_url] : []);
+                    if (allPhotos.length === 0) return null;
+
+                    return (
+                      <div className="mb-4">
+                        <div className="flex items-center justify-between mb-1.5">
+                          <span className="text-[11px] font-bold text-deepnavy uppercase tracking-wider block">
+                            Citizen Incident Evidence:
+                          </span>
+                          <span className="text-[10px] font-bold text-teal-700 bg-teal-50 px-2 py-0.5 rounded border border-teal-200">
+                            {allPhotos.length} Photo{allPhotos.length > 1 ? 's' : ''} Attached
+                          </span>
+                        </div>
+                        <div className={`grid gap-2.5 ${
+                          allPhotos.length === 1 ? 'grid-cols-1 max-w-sm' :
+                          allPhotos.length === 2 ? 'grid-cols-2' :
+                          allPhotos.length === 3 ? 'grid-cols-3' :
+                          allPhotos.length === 4 ? 'grid-cols-2 sm:grid-cols-4' :
+                          'grid-cols-2 sm:grid-cols-3 md:grid-cols-5'
+                        }`}>
+                          {allPhotos.map((pUrl, pIdx) => {
+                            const resolved = resolveMediaUrl(pUrl);
+                            if (!resolved) return null;
+                            return (
+                              <a
+                                key={pIdx}
+                                href={resolved}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="group relative rounded-xl overflow-hidden border border-slate-200 aspect-video bg-slate-100 hover:shadow-md transition-all block cursor-pointer"
+                                title={`Photo #${pIdx + 1} - Click to view full image in new tab`}
+                              >
+                                <img
+                                  src={resolved}
+                                  alt={`Citizen evidence ${pIdx + 1}`}
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                />
+                                <span className="absolute bottom-1 left-1 bg-black/60 text-white text-[9px] font-bold px-1.5 py-0.5 rounded">
+                                  #{pIdx + 1}
+                                </span>
+                                <span className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity bg-white/90 text-slate-800 rounded-full p-1 text-[9px]">
+                                  🔍
+                                </span>
+                              </a>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Existing Proof if submitted */}
                   {resolveMediaUrl(task.proof_url) && (
                     <div className="mb-4">
-                      <span className="text-[11px] font-bold text-emerald-700 block mb-1">✓ Your Submitted Proof:</span>
-                      <img 
-                        src={resolveMediaUrl(task.proof_url)} 
-                        alt="Proof" 
-                        className="w-full h-36 object-cover rounded-xl border border-emerald-200" 
-                      />
+                      <span className="text-[11px] font-bold text-emerald-700 uppercase tracking-wider block mb-1">
+                        ✓ Your Submitted Resolution Proof:
+                      </span>
+                      <a
+                        href={resolveMediaUrl(task.proof_url)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block group relative rounded-xl overflow-hidden border border-emerald-200 aspect-video bg-slate-100"
+                        title="Click to view full completion proof image"
+                      >
+                        <img 
+                          src={resolveMediaUrl(task.proof_url)} 
+                          alt="Proof" 
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200" 
+                        />
+                        <span className="absolute bottom-1.5 left-1.5 bg-emerald-800/80 text-white text-[10px] font-bold px-2 py-0.5 rounded">
+                          Resolution Proof
+                        </span>
+                      </a>
                     </div>
                   )}
 
@@ -825,27 +914,73 @@ export default function WorkerDashboard() {
 
             <form onSubmit={handleMarkBlocked} className="p-6 space-y-4">
               <p className="text-xs text-slate-600">
-                Department Administration will be immediately alerted with high priority to clear the obstruction or arrange police escort.
+                Department Administration and the Citizen will be immediately notified. The task will be marked as Blocked / On Hold and removed from active in-progress work.
               </p>
 
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-deepnavy mb-1">
-                  Obstruction Reason *
+                  Reason Category *
+                </label>
+                <select
+                  value={blockedType}
+                  onChange={(e) => setBlockedType(e.target.value)}
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white font-medium focus:ring-2 focus:ring-red-500"
+                  required
+                >
+                  <option value="Fake Complaint / Spurious (No issue found on site)">Fake Complaint / Spurious (No issue found on site)</option>
+                  <option value="Already Fixed / Resolved (No work needed)">Already Fixed / Resolved (No work needed)</option>
+                  <option value="Physical Obstruction / Access Blocked">Physical Obstruction / Access Blocked</option>
+                  <option value="Safety Hazard / Live Wire / Flooding Risk">Safety Hazard / Live Wire / Flooding Risk</option>
+                  <option value="Severe Weather / Natural Barrier">Severe Weather / Natural Barrier</option>
+                  <option value="Other Obstruction">Other Obstruction</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-deepnavy mb-1">
+                  Additional Notes / Details
                 </label>
                 <textarea
-                  rows="3"
-                  required
+                  rows="2"
                   value={blockedReason}
                   onChange={(e) => setBlockedReason(e.target.value)}
-                  placeholder="e.g. Parked vehicles blocking drain access / Water main flooding / Live electrical wire hazard..."
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300"
+                  placeholder="e.g. Inspected spot, road is in good condition with no potholes found. Citizens confirmed issue was fixed yesterday..."
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:ring-2 focus:ring-red-500"
                 ></textarea>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-deepnavy mb-1">
+                  Attach On-Site Photo Proof (Optional)
+                </label>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        setBlockedFile(file);
+                        setBlockedPreview(URL.createObjectURL(file));
+                      } else {
+                        setBlockedFile(null);
+                        setBlockedPreview(null);
+                      }
+                    }}
+                    className="text-xs text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-red-100 file:text-red-700 hover:file:bg-red-200 cursor-pointer"
+                  />
+                  {blockedPreview && (
+                    <div className="w-10 h-10 rounded-xl overflow-hidden border border-slate-300 shadow-2xs shrink-0">
+                      <img src={blockedPreview} alt="Obstruction preview" className="w-full h-full object-cover" />
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setBlockedModalTask(null)}
+                  onClick={() => { setBlockedModalTask(null); setBlockedFile(null); setBlockedPreview(null); }}
                   className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold"
                 >
                   Cancel
@@ -853,9 +988,9 @@ export default function WorkerDashboard() {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-md"
+                  className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-md flex items-center gap-2"
                 >
-                  {submitting ? 'Submitting Alert...' : 'Mark Blocked & Alert Admin'}
+                  {submitting ? 'Submitting...' : 'Mark Blocked & Alert Admin'}
                 </button>
               </div>
             </form>

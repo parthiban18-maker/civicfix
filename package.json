@@ -4,7 +4,7 @@
   "description": "CivicFix Smart Municipal Infrastructure & Unified Workforce Management Platform",
   "private": true,
   "scripts": {
-    "dev": "node -e \"const { spawn } = require('child_process'); spawn('node', ['server.js'], { cwd: 'backend', stdio: 'inherit', shell: true }); spawn('npm', ['run', 'dev'], { cwd: 'frontend', stdio: 'inherit', shell: true });\"",
+    "dev": "node -e \"const { spawn } = require('child_process'); const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'; spawn('node', ['server.js'], { cwd: 'backend', stdio: 'inherit', shell: true }); spawn(npmCmd, ['run', 'dev'], { cwd: 'frontend', stdio: 'inherit', shell: true });\"",
     "start": "cd backend && node server.js",
     "backend": "cd backend && node server.js",
     "frontend": "cd frontend && npm run dev",

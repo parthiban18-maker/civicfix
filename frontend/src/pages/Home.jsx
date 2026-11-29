@@ -7,10 +7,15 @@ export default function Home() {
   useEffect(() => {
     if (location.hash) {
       const targetId = location.hash.replace('#', '');
-      const el = document.getElementById(targetId);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+      const scroll = () => {
+        const el = document.getElementById(targetId);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      };
+      scroll();
+      const timer = setTimeout(scroll, 120);
+      return () => clearTimeout(timer);
     }
   }, [location.hash]);
   const categories = [
@@ -156,6 +161,34 @@ export default function Home() {
                 <div className="w-36 h-1 bg-gradient-to-r from-tealaccent to-transparent rounded-full mt-1"></div>
               </div>
 
+              {/* Quick Hero Action Buttons */}
+              <div className="pt-5 flex flex-wrap items-center gap-3.5">
+                <a
+                  href="#login"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    document.getElementById('login')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
+                  className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-civicblue to-brightblue hover:from-blue-700 hover:to-blue-600 text-white font-bold text-sm sm:text-base shadow-lg hover:shadow-xl hover:-translate-y-0.5 transition-all flex items-center gap-2.5 group cursor-pointer"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 16l-4-4m0 0l4-4m-4 4h14m-5 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h7a3 3 0 013 3v1" />
+                  </svg>
+                  <span>Login to Portals</span>
+                  <span className="group-hover:translate-y-0.5 transition-transform">↓</span>
+                </a>
+
+                <Link
+                  to="/register"
+                  className="px-5 py-3.5 rounded-2xl bg-white hover:bg-emerald-50 text-tealaccent border border-emerald-200 font-bold text-sm sm:text-base shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all flex items-center gap-2"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-2-5a4 4 0 11-8 0 4 4 0 018 0zM3 20a6 6 0 0112 0v1H3v-1z" />
+                  </svg>
+                  <span>Citizen Registration</span>
+                </Link>
+              </div>
+
             </div>
 
             {/* Right Hero Visual Accent (Cleaner Streets, Safer Communities, Stronger Cities) */}
@@ -201,7 +234,8 @@ export default function Home() {
       {/* ======================================================== */}
       {/* 2. FOUR ROLE-SELECTION CARDS (Reference Image Row)      */}
       {/* ======================================================== */}
-      <section className="relative -mt-6 sm:-mt-10 z-20 pb-16">
+      <section id="login" className="relative -mt-6 sm:-mt-10 z-20 pb-16 scroll-mt-24">
+        <div id="portals" className="scroll-mt-24" />
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">

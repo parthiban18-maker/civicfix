@@ -204,11 +204,28 @@ const hasValidImageSignature = (filePath, mimetype) => {
 };
 
 const validateImageFile = (req, res, next) => {
-  if (!req.file) return next();
-  if (!hasValidImageSignature(req.file.path, req.file.mimetype)) {
-    cleanupUploadedFile(req.file.path);
-    req.file = undefined;
-    return res.status(400).json({ error: 'Uploaded file failed image integrity validation. Only genuine JPEG, PNG, WebP, or GIF images are allowed.' });
+  const allFiles = [];
+  if (req.file) allFiles.push(req.file);
+  if (req.files) {
+    if (Array.isArray(req.files)) {
+      allFiles.push(...req.files);
+    } else {
+      Object.values(req.files).forEach(fArr => {
+        if (Array.isArray(fArr)) allFiles.push(...fArr);
+        else if (fArr) allFiles.push(fArr);
+      });
+    }
+  }
+
+  if (allFiles.length === 0) return next();
+
+  for (const f of allFiles) {
+    if (!hasValidImageSignature(f.path, f.mimetype)) {
+      allFiles.forEach(fileItem => cleanupUploadedFile(fileItem.path));
+      req.file = undefined;
+      req.files = undefined;
+      return res.status(400).json({ error: 'Uploaded photo failed image integrity validation. Only genuine JPEG, PNG, WebP, or GIF images are allowed.' });
+    }
   }
   return next();
 };
@@ -539,6 +556,8 @@ const initDatabase = async () => {
       { name: 'is_overdue', type: 'INTEGER DEFAULT 0' },
       { name: 'blocked_reason', type: 'TEXT' },
       { name: 'rejection_reason', type: 'TEXT' },
+      { name: 'cancellation_reason', type: 'TEXT' },
+      { name: 'cancellation_proof_url', type: 'TEXT' },
       { name: 'proof_notes', type: 'TEXT' },
       { name: 'completion_submitted_at', type: 'DATETIME' },
       { name: 'verified_at', type: 'DATETIME' },
@@ -546,6 +565,11 @@ const initDatabase = async () => {
       { name: 'verification_notes', type: 'TEXT' },
       { name: 'is_deleted_by_citizen', type: 'INTEGER DEFAULT 0' },
       { name: 'deleted_by_citizen_at', type: 'DATETIME' },
+      { name: 'photo_urls', type: 'TEXT' },
+      { name: 'state', type: 'TEXT' },
+      { name: 'district', type: 'TEXT' },
+      { name: 'city', type: 'TEXT' },
+      { name: 'street', type: 'TEXT' },
       { name: 'updated_at', type: 'DATETIME' }
     ]);
 
@@ -1536,11 +1560,19 @@ app.get('/api/location/reverse-geocode', authenticateToken, async (req, res) => 
       const data = await response.json();
       const formattedAddress = formatNominatimAddress(data, latNum, lngNum);
       const components = data.address || {};
+      const state = components.state || '';
+      const district = (components.county || components.district || components.state_district || '').replace(/ district$/i, '').trim();
+      const city = components.city || components.town || components.village || components.suburb || components.municipality || '';
+      const street = components.road || components.street || components.neighbourhood || components.suburb || data.name || '';
 
       // Store in memory cache
       geocodeCache.set(cacheKey, {
         address: formattedAddress,
         displayName: data.display_name || formattedAddress,
+        state,
+        district,
+        city,
+        street,
         components,
         timestamp: now
       });
@@ -1549,6 +1581,10 @@ app.get('/api/location/reverse-geocode', authenticateToken, async (req, res) => 
         success: true,
         address: formattedAddress,
         displayName: data.display_name || formattedAddress,
+        state,
+        district,
+        city,
+        street,
         components,
         coordinates: { latitude: latNum, longitude: lngNum },
         cached: false,
@@ -1569,13 +1605,527 @@ app.get('/api/location/reverse-geocode', authenticateToken, async (req, res) => 
 });
 
 // ==========================================
+// HIERARCHICAL LOCATION ENGINE (State -> District -> City -> Street)
+// ==========================================
+const INDIAN_STATES = [
+  'Tamil Nadu', 'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar',
+  'Chhattisgarh', 'Goa', 'Gujarat', 'Haryana', 'Himachal Pradesh',
+  'Jharkhand', 'Karnataka', 'Kerala', 'Madhya Pradesh', 'Maharashtra',
+  'Manipur', 'Meghalaya', 'Mizoram', 'Nagaland', 'Odisha',
+  'Punjab', 'Rajasthan', 'Sikkim', 'Telangana', 'Tripura',
+  'Uttar Pradesh', 'Uttarakhand', 'West Bengal', 'Delhi',
+  'Andaman and Nicobar Islands', 'Chandigarh', 'Dadra and Nagar Haveli and Daman and Diu',
+  'Jammu and Kashmir', 'Ladakh', 'Lakshadweep', 'Puducherry'
+];
+
+const DISTRICTS_MAP = {
+  'Tamil Nadu': [
+    'Ariyalur', 'Chengalpattu', 'Chennai', 'Coimbatore', 'Cuddalore',
+    'Dharmapuri', 'Dindigul', 'Erode', 'Kallakurichi', 'Kanchipuram',
+    'Kanyakumari', 'Karur', 'Krishnagiri', 'Madurai', 'Mayiladuthurai',
+    'Nagapattinam', 'Namakkal', 'Nilgiris', 'Perambalur', 'Pudukkottai',
+    'Ramanathapuram', 'Ranipet', 'Salem', 'Sivaganga', 'Tenkasi',
+    'Thanjavur', 'Theni', 'Thoothukudi', 'Tiruchirappalli', 'Tirunelveli',
+    'Tirupathur', 'Tiruppur', 'Tiruvallur', 'Tiruvannamalai', 'Tiruvarur',
+    'Vellore', 'Viluppuram', 'Virudhunagar'
+  ],
+  'Kerala': [
+    'Alappuzha', 'Ernakulam', 'Idukki', 'Kannur', 'Kasaragod',
+    'Kollam', 'Kottayam', 'Kozhikode', 'Malappuram', 'Palakkad',
+    'Pathanamthitta', 'Thiruvananthapuram', 'Thrissur', 'Wayanad'
+  ],
+  'Karnataka': [
+    'Bagalkot', 'Ballari', 'Belagavi', 'Bengaluru Rural', 'Bengaluru Urban',
+    'Bidar', 'Chamarajanagar', 'Chikkaballapur', 'Chikkamagaluru', 'Chitradurga',
+    'Dakshina Kannada', 'Davanagere', 'Dharwad', 'Gadag', 'Hassan',
+    'Haveri', 'Kalaburagi', 'Kodagu', 'Kolar', 'Koppal',
+    'Mandya', 'Mysuru', 'Raichur', 'Ramanagara', 'Shivamogga',
+    'Tumakuru', 'Udupi', 'Uttara Kannada', 'Vijayapura', 'Yadgir'
+  ],
+  'Andhra Pradesh': [
+    'Alluri Sitharama Raju', 'Anakapalli', 'Ananthapuramu', 'Annamayya', 'Bapatla',
+    'Chittoor', 'Dr. B.R. Ambedkar Konaseema', 'East Godavari', 'Eluru', 'Guntur',
+    'Kakinada', 'Krishna', 'Kurnool', 'Nandyal', 'NTR',
+    'Palnadu', 'Parvathipuram Manyam', 'Prakasam', 'Sri Potti Sriramulu Nellore', 'Sri Sathya Sai',
+    'Srikakulam', 'Tirupati', 'Visakhapatnam', 'Vizianagaram', 'West Godavari', 'YSR Kadapa'
+  ],
+  'Telangana': [
+    'Adilabad', 'Bhadradri Kothagudem', 'Hyderabad', 'Jagtial', 'Jangaon',
+    'Jayashankar Bhupalpally', 'Jogulamba Gadwal', 'Kamareddy', 'Karimnagar', 'Khammam',
+    'Komaram Bheem Asifabad', 'Mahabubabad', 'Mahabubnagar', 'Mancherial', 'Medak',
+    'Medchal-Malkajgiri', 'Mulugu', 'Nagarkurnool', 'Nalgonda', 'Narayanpet',
+    'Nirmal', 'Nizamabad', 'Peddapalli', 'Rajanna Sircilla', 'Rangareddy',
+    'Sangareddy', 'Siddipet', 'Suryapet', 'Vikarabad', 'Wanaparthy', 'Warangal', 'Hanamkonda', 'Yadadri Bhuvanagiri'
+  ],
+  'Maharashtra': [
+    'Ahmednagar', 'Akola', 'Amravati', 'Aurangabad', 'Beed', 'Bhandara',
+    'Buldhana', 'Chandrapur', 'Dhule', 'Gadchiroli', 'Gondia', 'Hingoli',
+    'Jalgaon', 'Jalna', 'Kolhapur', 'Latur', 'Mumbai City', 'Mumbai Suburban',
+    'Nagpur', 'Nanded', 'Nandurbar', 'Nashik', 'Osmanabad', 'Palghar',
+    'Parbhani', 'Pune', 'Raigad', 'Ratnagiri', 'Sangli', 'Satara',
+    'Sindhudurg', 'Solapur', 'Thane', 'Wardha', 'Washim', 'Yavatmal'
+  ],
+  'Delhi': [
+    'Central Delhi', 'East Delhi', 'New Delhi', 'North Delhi', 'North East Delhi',
+    'North West Delhi', 'Shahdara', 'South Delhi', 'South East Delhi', 'South West Delhi', 'West Delhi'
+  ]
+};
+
+const CITIES_MAP = {
+  'Chennai': [
+    'Anna Nagar', 'T. Nagar', 'Adyar', 'Velachery', 'Mylapore', 'Tambaram',
+    'Guindy', 'Ambattur', 'Royapettah', 'Thiruvanmiyur', 'Besant Nagar', 'Alwarpet',
+    'Kodambakkam', 'Kilpauk', 'Perambur', 'Tondiarpet', 'Purasawalkam', 'Nungambakkam',
+    'Pammal', 'Chromepet', 'Pallavaram', 'Madipakkam', 'Sholinganallur', 'Porur',
+    'Egmore', 'Triplicane', 'Saidapet', 'Royapuram', 'Vadapalani', 'Koyambedu', 'Ashok Nagar'
+  ],
+  'Madurai': [
+    'Madurai City', 'Iyer Bungalow', 'K.K. Nagar', 'Anna Nagar', 'Villapuram',
+    'Sellur', 'Goripalayam', 'Teppakulam', 'Simmakkal', 'Thiruparankundram', 'Melur',
+    'Usilampatti', 'Vadipatti', 'Thirumangalam', 'Alanganallur', 'Sholavandan', 'Othakadai',
+    'Tallakulam', 'Arapalayam', 'Pudur', 'Bibikulam', 'Kochadai'
+  ],
+  'Coimbatore': [
+    'Coimbatore City', 'Gandhipuram', 'RS Puram', 'Peelamedu', 'Singanallur',
+    'Saibaba Colony', 'Saravanampatti', 'Ukkadam', 'Pollachi', 'Mettupalayam',
+    'Sulur', 'Thondamuthur', 'Annur', 'Kinathukadavu', 'Valparai', 'Ramanathapuram', 'Vadavalli'
+  ],
+  'Tiruchirappalli': [
+    'Tiruchirappalli City', 'Thillai Nagar', 'Srirangam', 'K.K. Nagar', 'Cantonment',
+    'Ponmalai', 'Thuvakudi', 'Lalgudi', 'Manapparai', 'Musiri', 'Thiruverumbur',
+    'Woraiyur', 'Palakkarai', 'Ariyamangalam', 'Golden Rock'
+  ],
+  'Salem': [
+    'Salem City', 'Fairlands', 'Hasthampatti', 'Suramangalam', 'Shevapet',
+    'Ammapet', 'Attur', 'Mettur', 'Omalur', 'Edappadi', 'Sankagiri', 'Yercaud'
+  ],
+  'Tirunelveli': [
+    'Tirunelveli City', 'Palayamkottai', 'Vannarpettai', 'Melapalayam', 'Tirunelveli Town',
+    'Ambasamudram', 'Nanguneri', 'Radhapuram', 'Cheranmahadevi', 'Tenkasi Border', 'Valliyur'
+  ],
+  'Erode': [
+    'Erode City', 'Perundurai', 'Bhavani', 'Gobichettipalayam', 'Sathyamangalam',
+    'Anthiyur', 'Kodumudi', 'Modakkurichi', 'Chithode', 'Surampatti'
+  ],
+  'Tiruppur': [
+    'Tiruppur City', 'Avinashi', 'Dharapuram', 'Kangeyam', 'Madathukulam',
+    'Palladam', 'Udumalaipettai', 'Vellakoil', 'Uthukuli'
+  ],
+  'Vellore': [
+    'Vellore City', 'Katpadi', 'Gudiyatham', 'Anaicut', 'Kaniyambadi',
+    'Sathuvachari', 'Bagayam', 'Thorapadi', 'Otteri'
+  ],
+  'Thanjavur': [
+    'Thanjavur City', 'Kumbakonam', 'Papanasam', 'Pattukkottai', 'Peravurani',
+    'Orathanadu', 'Thiruvaiyaru', 'Budalur', 'Medical College Area'
+  ],
+  'Dindigul': [
+    'Dindigul City', 'Palani', 'Kodaikanal', 'Oddanchatram', 'Natham',
+    'Nilakkottai', 'Vedasandur', 'Attur', 'Batlagundu'
+  ],
+  'Kanchipuram': [
+    'Kanchipuram City', 'Sriperumbudur', 'Walajabad', 'Uthiramerur', 'Kundrathur'
+  ],
+  'Chengalpattu': [
+    'Chengalpattu City', 'Tambaram South', 'Maraimalai Nagar', 'Mahabalipuram',
+    'Kelambakkam', 'Guduvanchery', 'Singaperumal Koil', 'Thiruporur', 'Madurantakam'
+  ],
+  'Tiruvallur': [
+    'Tiruvallur City', 'Avadi', 'Poonamallee', 'Gummidipoondi', 'Ponneri',
+    'Thiruninravur', 'Tiruttani', 'Minjur', 'Uthukkottai'
+  ],
+  'Cuddalore': [
+    'Cuddalore City', 'Chidambaram', 'Panruti', 'Vridhachalam', 'Neyveli',
+    'Kattumannarkoil', 'Kurinjipadi', 'Bhuvanagiri'
+  ],
+  'Thoothukudi': [
+    'Thoothukudi City', 'Kovilpatti', 'Tiruchendur', 'Sathankulam', 'Srivaikuntam',
+    'Ottapidaram', 'Ettayapuram', 'Vilathikulam'
+  ]
+};
+
+// 1. Get States (all Indian states & UTs, with search filtering)
+app.get('/api/location/states', authenticateToken, (req, res) => {
+  const q = String(req.query.q || '').trim().toLowerCase();
+  let list = INDIAN_STATES;
+  if (q) {
+    list = list.filter(s => s.toLowerCase().includes(q));
+  }
+  res.json(list);
+});
+
+// 2. Get Districts by State
+app.get('/api/location/districts', authenticateToken, async (req, res) => {
+  const state = String(req.query.state || '').trim();
+  const q = String(req.query.q || '').trim().toLowerCase();
+
+  let districts = DISTRICTS_MAP[state] || [];
+  if (districts.length === 0 && state) {
+    const foundState = Object.keys(DISTRICTS_MAP).find(s => s.toLowerCase() === state.toLowerCase());
+    if (foundState) districts = DISTRICTS_MAP[foundState];
+  }
+
+  if (districts.length === 0 && state) {
+    try {
+      const pUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(state)}&limit=25`;
+      const pRes = await fetch(pUrl);
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        const dSet = new Set();
+        (pData.features || []).forEach(f => {
+          const county = f.properties?.county || f.properties?.district;
+          if (county) dSet.add(county.replace(/ district$/i, '').trim());
+        });
+        districts = Array.from(dSet);
+      }
+    } catch (e) {
+      console.warn('Dynamic district fetch failed:', e.message);
+    }
+  }
+
+  if (q) {
+    districts = districts.filter(d => d.toLowerCase().includes(q));
+  }
+  res.json(districts);
+});
+
+// 3. Get Cities / Towns / Taluks by District & State
+app.get('/api/location/cities', authenticateToken, async (req, res) => {
+  const district = String(req.query.district || '').trim();
+  const state = String(req.query.state || '').trim();
+  const q = String(req.query.q || '').trim().toLowerCase();
+
+  let cities = CITIES_MAP[district] || [];
+  if (cities.length === 0 && district) {
+    const foundDist = Object.keys(CITIES_MAP).find(d => d.toLowerCase() === district.toLowerCase());
+    if (foundDist) cities = CITIES_MAP[foundDist];
+  }
+
+  if (district || q) {
+    try {
+      const searchTerms = [q, district, state].filter(Boolean).join(' ');
+      const pUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(searchTerms)}&limit=15`;
+      const pRes = await fetch(pUrl);
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        const cSet = new Set(cities);
+        (pData.features || []).forEach(f => {
+          const cName = f.properties?.city || f.properties?.town || f.properties?.village || f.properties?.name;
+          if (cName && cName.length < 35 && !cSet.has(cName)) {
+            cSet.add(cName);
+          }
+        });
+        cities = Array.from(cSet);
+      }
+    } catch (e) {}
+  }
+
+  if (q) {
+    cities = cities.filter(c => c.toLowerCase().includes(q));
+  }
+  res.json(cities.slice(0, 30));
+});
+
+const DISTRICT_CENTERS = {
+  'Madurai': { lat: 9.9252, lon: 78.1198, radiusKm: 55 },
+  'Chennai': { lat: 13.0827, lon: 80.2707, radiusKm: 35 },
+  'Coimbatore': { lat: 11.0168, lon: 76.9558, radiusKm: 55 },
+  'Tiruchirappalli': { lat: 10.7905, lon: 78.7047, radiusKm: 55 },
+  'Salem': { lat: 11.6643, lon: 78.1460, radiusKm: 55 },
+  'Tirunelveli': { lat: 8.7139, lon: 77.7567, radiusKm: 55 },
+  'Erode': { lat: 11.3410, lon: 77.7172, radiusKm: 50 },
+  'Tiruppur': { lat: 11.1085, lon: 77.3411, radiusKm: 50 },
+  'Vellore': { lat: 12.9165, lon: 79.1325, radiusKm: 50 },
+  'Thanjavur': { lat: 10.7870, lon: 79.1378, radiusKm: 50 },
+  'Dindigul': { lat: 10.3673, lon: 77.9803, radiusKm: 55 },
+  'Kanchipuram': { lat: 12.8342, lon: 79.7036, radiusKm: 45 },
+  'Chengalpattu': { lat: 12.6841, lon: 79.9836, radiusKm: 45 },
+  'Tiruvallur': { lat: 13.1432, lon: 79.9074, radiusKm: 45 },
+  'Cuddalore': { lat: 11.7480, lon: 79.7714, radiusKm: 50 },
+  'Thoothukudi': { lat: 8.7642, lon: 78.1348, radiusKm: 55 },
+  'Theni': { lat: 10.0104, lon: 77.4768, radiusKm: 45 },
+  'Virudhunagar': { lat: 9.5872, lon: 77.9579, radiusKm: 50 },
+  'Sivaganga': { lat: 9.8433, lon: 78.4809, radiusKm: 55 },
+  'Ramanathapuram': { lat: 9.3639, lon: 78.8395, radiusKm: 55 },
+  'Kanyakumari': { lat: 8.0883, lon: 77.5385, radiusKm: 40 },
+  'Karur': { lat: 10.9601, lon: 78.0766, radiusKm: 45 },
+  'Namakkal': { lat: 11.2189, lon: 78.1674, radiusKm: 45 },
+  'Dharmapuri': { lat: 12.1211, lon: 78.1582, radiusKm: 50 },
+  'Krishnagiri': { lat: 12.5186, lon: 78.2137, radiusKm: 55 },
+  'Tiruvannamalai': { lat: 12.2253, lon: 79.0747, radiusKm: 50 },
+  'Viluppuram': { lat: 11.9401, lon: 79.4861, radiusKm: 50 },
+  'Kallakurichi': { lat: 11.7383, lon: 78.9639, radiusKm: 45 },
+  'Ranipet': { lat: 12.9274, lon: 79.3330, radiusKm: 40 },
+  'Tirupathur': { lat: 12.4958, lon: 78.5678, radiusKm: 40 },
+  'Mayiladuthurai': { lat: 11.1075, lon: 79.6524, radiusKm: 40 },
+  'Nagapattinam': { lat: 10.7672, lon: 79.8449, radiusKm: 40 },
+  'Tiruvarur': { lat: 10.7725, lon: 79.6365, radiusKm: 40 },
+  'Pudukkottai': { lat: 10.3797, lon: 78.8208, radiusKm: 50 },
+  'Perambalur': { lat: 11.2342, lon: 78.8821, radiusKm: 40 },
+  'Ariyalur': { lat: 11.1401, lon: 79.0786, radiusKm: 40 },
+  'Nilgiris': { lat: 11.4102, lon: 76.6950, radiusKm: 45 },
+  'Tenkasi': { lat: 8.9594, lon: 77.3161, radiusKm: 45 },
+  'Bengaluru Urban': { lat: 12.9716, lon: 77.5946, radiusKm: 40 },
+  'Hyderabad': { lat: 17.3850, lon: 78.4867, radiusKm: 45 },
+  'Ernakulam': { lat: 9.9816, lon: 76.2999, radiusKm: 45 },
+  'Thiruvananthapuram': { lat: 8.5241, lon: 76.9366, radiusKm: 45 }
+};
+
+const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+            Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+};
+
+// 4. Get Streets & Localities (Multi-source street engine: Google Suggest + Photon + Nominatim strictly scoped to City & District)
+app.get('/api/location/streets', authenticateToken, async (req, res) => {
+  try {
+    const streetQuery = String(req.query.street || req.query.q || '').trim();
+    const city = String(req.query.city || '').trim();
+    const district = String(req.query.district || '').trim();
+    const state = String(req.query.state || 'Tamil Nadu').trim();
+
+    if (!streetQuery || streetQuery.length < 2) {
+      return res.json([]);
+    }
+
+    const cleanDistrict = district.replace(/ district$/i, '').trim();
+    const cleanCity = city.replace(/ City$/i, '').trim();
+
+    // Determine district center coordinate for strict spatial filtering
+    let center = DISTRICT_CENTERS[cleanDistrict] || null;
+    if (!center && cleanDistrict) {
+      const matchKey = Object.keys(DISTRICT_CENTERS).find(k => k.toLowerCase() === cleanDistrict.toLowerCase());
+      if (matchKey) center = DISTRICT_CENTERS[matchKey];
+    }
+
+    // Dynamic center lookup if not in pre-mapped dictionary
+    if (!center && cleanDistrict) {
+      try {
+        const dUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent([cleanDistrict, state, 'India'].filter(Boolean).join(' '))}&limit=1`;
+        const dRes = await fetch(dUrl, { signal: AbortSignal.timeout(2000) });
+        if (dRes.ok) {
+          const dData = await dRes.json();
+          const first = dData.features?.[0];
+          if (first && first.geometry?.coordinates) {
+            center = {
+              lat: first.geometry.coordinates[1],
+              lon: first.geometry.coordinates[0],
+              radiusKm: 55
+            };
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (!center) {
+      center = { lat: 9.9252, lon: 78.1198, radiusKm: 60 };
+    }
+
+    const results = [];
+    const seen = new Set();
+
+    function addStreetResult(item) {
+      const key = (item.name || item.street || '').toLowerCase().trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      results.push(item);
+    }
+
+    const allDistrictsInState = DISTRICTS_MAP[state] || DISTRICTS_MAP['Tamil Nadu'] || [];
+
+    // Helper: detect if a string mentions a conflicting district
+    function hasConflictingDistrict(text) {
+      if (!text || !cleanDistrict) return false;
+      const t = text.toLowerCase();
+      const targetDistLower = cleanDistrict.toLowerCase();
+      if (t.includes(targetDistLower)) return false;
+
+      for (const otherD of allDistrictsInState) {
+        const otherDLower = otherD.toLowerCase();
+        if (otherDLower === targetDistLower) continue;
+        if (t.includes(otherDLower)) {
+          return true; // Conflicting district detected!
+        }
+      }
+      return false;
+    }
+
+    // 1. Query Google Maps / Search Live Suggestions for real-world streets in this City
+    const googleQueries = [
+      `${streetQuery} street ${cleanCity || cleanDistrict}`,
+      `${streetQuery} nagar ${cleanCity || cleanDistrict}`,
+      `${streetQuery} road ${cleanCity || cleanDistrict}`,
+      `${streetQuery} ${cleanCity || cleanDistrict}`
+    ];
+
+    await Promise.all(googleQueries.map(async (gq) => {
+      try {
+        const gUrl = `https://suggestqueries.google.com/complete/search?client=chrome&q=${encodeURIComponent(gq)}`;
+        const gRes = await fetch(gUrl, { signal: AbortSignal.timeout(2500) });
+        if (gRes.ok) {
+          const gData = await gRes.json();
+          const suggestions = gData[1] || [];
+          for (const s of suggestions) {
+            if (hasConflictingDistrict(s)) continue;
+            if (/food|hospital|pincode|pin code|contact|number|photo|vs|timing|zone|review|news/i.test(s)) continue;
+
+            // Remove trailing city/district if repeated
+            let cleanedName = s.replace(new RegExp(`\\s*(?:in\\s*)?${cleanCity || cleanDistrict}\\s*.*$`, 'i'), '').trim();
+            if (cleanedName.length >= 2) {
+              const formatted = cleanedName.replace(/\b\w/g, c => c.toUpperCase());
+              const fullAddress = `${formatted}, ${cleanCity ? cleanCity + ', ' : ''}${cleanDistrict}, ${state}, India`;
+              addStreetResult({
+                name: formatted,
+                street: formatted,
+                city: cleanCity || cleanDistrict,
+                district: cleanDistrict,
+                state,
+                display_name: fullAddress,
+                lat: center.lat,
+                lon: center.lon,
+                latitude: center.lat,
+                longitude: center.lon,
+                source: 'google_maps',
+                type: 'street'
+              });
+            }
+          }
+        }
+      } catch (e) {}
+    }));
+
+    // 2. Query Photon Engine with spatial biasing and strict distance radius
+    try {
+      const pQueries = [
+        streetQuery,
+        [streetQuery, cleanCity].filter(Boolean).join(' '),
+        [streetQuery, cleanDistrict].filter(Boolean).join(' ')
+      ];
+
+      for (const pq of pQueries) {
+        if (!pq) continue;
+        try {
+          const pUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(pq)}&lat=${center.lat}&lon=${center.lon}&limit=12`;
+          const pRes = await fetch(pUrl, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(2500) });
+          if (pRes.ok) {
+            const data = await pRes.json();
+            for (const f of (data.features || [])) {
+              const p = f.properties || {};
+              const coords = f.geometry?.coordinates || [];
+              const name = p.name || p.street || '';
+              if (!name) continue;
+
+              const lat = coords[1];
+              const lon = coords[0];
+              if (!lat || !lon) continue;
+
+              // Strict Spatial Radius Filter
+              if (center && calculateDistanceKm(center.lat, center.lon, lat, lon) > center.radiusKm) {
+                continue;
+              }
+
+              // Strict Conflicting District Rejection
+              if (hasConflictingDistrict(p.county || '') || hasConflictingDistrict(p.city || '')) {
+                continue;
+              }
+
+              const rCity = p.city || p.town || p.village || cleanCity || cleanDistrict;
+              const rDistrict = (p.county || p.district || cleanDistrict).replace(/ district$/i, '');
+              const fullAddress = [name, p.street && p.street !== name ? p.street : null, rCity, rDistrict, state, p.country || 'India']
+                .filter(Boolean)
+                .join(', ');
+
+              addStreetResult({
+                name,
+                street: p.street || name,
+                city: rCity,
+                district: rDistrict,
+                state,
+                display_name: fullAddress,
+                lat,
+                lon,
+                latitude: lat,
+                longitude: lon,
+                source: 'osm',
+                type: p.osm_value || p.type || 'street'
+              });
+            }
+          }
+        } catch (err) {}
+        if (results.length >= 12) break;
+      }
+    } catch (e) {}
+
+    // 3. Exact user-typed street in this city (guarantees ANY street user wants is available and selectable)
+    if (streetQuery && streetQuery.length >= 2) {
+      const formattedUserStreet = streetQuery.replace(/\b\w/g, c => c.toUpperCase());
+      const fullAddress = `${formattedUserStreet}, ${cleanCity ? cleanCity + ', ' : ''}${cleanDistrict}, ${state}, India`;
+      addStreetResult({
+        name: formattedUserStreet,
+        street: formattedUserStreet,
+        city: cleanCity || cleanDistrict,
+        district: cleanDistrict,
+        state,
+        display_name: fullAddress,
+        lat: center.lat,
+        lon: center.lon,
+        latitude: center.lat,
+        longitude: center.lon,
+        source: 'city_direct',
+        type: 'street'
+      });
+    }
+
+    res.json(results.slice(0, 20));
+  } catch (err) {
+    return sendServerError(res, err, 'LOCATION_STREETS');
+  }
+});
+
+// Backward-compatible search endpoint
+app.get('/api/location/search', authenticateToken, async (req, res) => {
+  try {
+    const query = String(req.query.q || '').trim();
+    if (!query || query.length < 2) return res.json([]);
+    const response = await fetch(`http://localhost:${PORT}/api/location/streets?street=${encodeURIComponent(query)}`, {
+      headers: { Authorization: req.headers.authorization }
+    });
+    if (response.ok) {
+      const list = await response.json();
+      return res.json(list);
+    }
+    return res.json([]);
+  } catch (err) {
+    return res.json([]);
+  }
+});
+
+// ==========================================
 // 3. CITIZEN COMPLAINT WORKFLOW
 // ==========================================
 
-// Citizen Submit Complaint (Supports /api/citizen/complaints and /api/complaints)
-app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requireRole('CITIZEN'), upload.single('photo'), validateImageFile, async (req, res) => {
+// Citizen Submit Complaint (Supports /api/citizen/complaints and /api/complaints, up to 5 photos)
+app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requireRole('CITIZEN'), upload.fields([{ name: 'photos', maxCount: 5 }, { name: 'photo', maxCount: 5 }]), validateImageFile, async (req, res) => {
+  const getUploadedFiles = () => {
+    if (req.files && Array.isArray(req.files.photos) && req.files.photos.length > 0) {
+      return req.files.photos;
+    }
+    if (req.files && Array.isArray(req.files.photo) && req.files.photo.length > 0) {
+      return req.files.photo;
+    }
+    if (req.file) return [req.file];
+    return [];
+  };
+
   const cleanupAndRespond = (status, body) => {
-    cleanupUploadedFile(req.file && req.file.path);
+    const files = getUploadedFiles();
+    files.forEach(f => cleanupUploadedFile(f && f.path));
     return res.status(status).json(body);
   };
 
@@ -1589,10 +2139,21 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
       longitude,
       location_accuracy,
       location_capture_method,
-      priority
+      priority,
+      state,
+      district,
+      city,
+      street
     } = req.body;
 
-    if (!title || !String(title).trim() || !category || !String(category).trim() || !location || !String(location).trim()) {
+    const cleanState = state ? String(state).trim() : null;
+    const cleanDistrict = district ? String(district).trim() : null;
+    const cleanCity = city ? String(city).trim() : null;
+    const cleanStreet = street ? String(street).trim() : null;
+    const assembledLocation = [cleanStreet, cleanCity, cleanDistrict, cleanState].filter(Boolean).join(', ');
+    const cleanLocation = String(location || assembledLocation || '').trim();
+
+    if (!title || !String(title).trim() || !category || !String(category).trim() || !cleanLocation) {
       return cleanupAndRespond(400, { error: 'Title, category, and location are required' });
     }
 
@@ -1639,12 +2200,15 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
     // Auto-route category to matching department
     const targetDeptId = await resolveDepartmentForCategory(category);
 
-    const photoUrl = req.file ? `/uploads/${req.file.filename}` : null;
+    const uploadedFiles = getUploadedFiles().slice(0, 5);
+    const photoUrls = uploadedFiles.map(f => `/uploads/${f.filename}`);
+    const photoUrl = photoUrls[0] || null;
+    const photoUrlsJson = photoUrls.length > 0 ? JSON.stringify(photoUrls) : null;
+
     const nowIso = new Date().toISOString();
     const cleanTitle = String(title).trim();
     const cleanDescription = description ? String(description).trim() : '';
     const cleanCategory = String(category).trim();
-    const cleanLocation = String(location).trim();
 
     let complaintCode;
     let complaintId;
@@ -1663,9 +2227,9 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
       const insertResult = await dbRun(`
         INSERT INTO complaints (
           complaint_code, citizen_id, title, description, category, department_id,
-          location, latitude, longitude, location_accuracy, location_capture_method,
-          photo_url, priority, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted', ?, ?)
+          location, state, district, city, street, latitude, longitude, location_accuracy, location_capture_method,
+          photo_url, photo_urls, priority, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted', ?, ?)
       `, [
         complaintCode,
         req.user.id,
@@ -1674,11 +2238,16 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
         cleanCategory,
         targetDeptId,
         cleanLocation,
+        cleanState,
+        cleanDistrict,
+        cleanCity,
+        cleanStreet,
         parsedLat,
         parsedLng,
         parsedAccuracy,
         captureMethod,
         photoUrl,
+        photoUrlsJson,
         cleanPriority,
         nowIso,
         nowIso
@@ -1751,6 +2320,10 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
         category: cleanCategory,
         department_id: targetDeptId,
         location: cleanLocation,
+        state: cleanState,
+        district: cleanDistrict,
+        city: cleanCity,
+        street: cleanStreet,
         latitude: parsedLat,
         longitude: parsedLng,
         location_accuracy: parsedAccuracy,
@@ -1765,6 +2338,47 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
     return sendServerError(res, err);
   }
 });
+
+// Helper to safely parse multi-photo URLs array from DB record
+const parseComplaintPhotoUrls = (r) => {
+  if (!r) return [];
+  let urls = [];
+  if (r.photo_urls) {
+    if (Array.isArray(r.photo_urls)) {
+      urls = r.photo_urls;
+    } else if (typeof r.photo_urls === 'string') {
+      try {
+        const parsed = JSON.parse(r.photo_urls);
+        if (Array.isArray(parsed)) urls = parsed;
+      } catch (e) {}
+    }
+  }
+  if (urls.length === 0 && r.photo_url) {
+    urls = [r.photo_url];
+  }
+  urls = urls.filter(u => u && typeof u === 'string');
+
+  // Deduplicate files by checking content hash if files exist on disk
+  const uniqueUrls = [];
+  const seenHashes = new Set();
+  for (const u of urls) {
+    try {
+      const relPath = path.join(__dirname, u.startsWith('/') ? u.slice(1) : u);
+      if (fs.existsSync(relPath)) {
+        const h = crypto.createHash('md5').update(fs.readFileSync(relPath)).digest('hex');
+        if (!seenHashes.has(h)) {
+          seenHashes.add(h);
+          uniqueUrls.push(u);
+        }
+      } else {
+        if (!uniqueUrls.includes(u)) uniqueUrls.push(u);
+      }
+    } catch (e) {
+      if (!uniqueUrls.includes(u)) uniqueUrls.push(u);
+    }
+  }
+  return uniqueUrls;
+};
 
 // Citizen: Get My Complaints (Strictly authenticated citizen's own records)
 app.get('/api/citizen/my-complaints', authenticateToken, requireRole('CITIZEN'), async (req, res) => {
@@ -1833,9 +2447,12 @@ app.get('/api/citizen/my-complaints', authenticateToken, requireRole('CITIZEN'),
     // Compute live overdue status from backend time
     const now = new Date();
     const enriched = rows.map(r => {
-      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled'].includes(r.status);
+      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled', 'Blocked'].includes(r.status);
+      const photoUrls = parseComplaintPhotoUrls(r);
       return {
         ...r,
+        photo_urls: photoUrls,
+        photo_url: photoUrls[0] || r.photo_url || null,
         is_overdue: isOverdueNow ? 1 : r.is_overdue,
         formatted_submitted: formatToIST(r.created_at),
         formatted_deadline: formatToIST(r.deadline)
@@ -1848,7 +2465,7 @@ app.get('/api/citizen/my-complaints', authenticateToken, requireRole('CITIZEN'),
   }
 });
 
-// Citizen / Admin: Delete Complaint with Ownership Verification & Status Protection
+// Citizen / Admin: Delete Complaint with Ownership Verification & Cascade Cleanup
 const handleDeleteComplaint = async (req, res) => {
   try {
     const identifier = req.params.id;
@@ -1871,11 +2488,10 @@ const handleDeleteComplaint = async (req, res) => {
       return res.status(403).json({ error: 'Forbidden: You can only delete your own complaints.' });
     }
 
-    // Status restriction: cannot delete once assigned or active field operations/verification are underway
-    const nonDeletableStatuses = ['Assigned', 'In Progress', 'Awaiting Verification', 'Resolved'];
-    if (nonDeletableStatuses.includes(complaint.status) || complaint.assigned_worker_id) {
+    // Restriction: Cannot delete once officially verified and resolved (preserves historical municipal audit)
+    if (complaint.status === 'Resolved' && req.user.role !== 'SUPER_ADMIN') {
       return res.status(400).json({
-        error: `Cannot delete complaint while it is ${complaint.status || 'Assigned'}. A municipal technician has already been assigned or work is actively underway.`
+        error: `Cannot delete complaint ${complaint.complaint_code} because it has already been verified and resolved as completed municipal work.`
       });
     }
 
@@ -1897,9 +2513,18 @@ const handleDeleteComplaint = async (req, res) => {
       throw txErr;
     }
 
+    // If a worker was assigned, notify them so their active job queue is cleared
+    if (complaint.assigned_worker_id) {
+      await dbRun(
+        'INSERT INTO notifications (user_id, title, message, type, created_at) VALUES (?, ?, ?, ?, ?)',
+        [complaint.assigned_worker_id, `Complaint ${complaintCode} Removed`, `Citizen removed complaint ${complaintCode}. Assignment has been cleared.`, 'INFO', new Date().toISOString()]
+      );
+    }
+
     // Remove uploaded photo and proof files from disk after DB commit
     cleanupUploadedFile(resolveUploadFilePath(complaint.photo_url));
     cleanupUploadedFile(resolveUploadFilePath(complaint.proof_url));
+    cleanupUploadedFile(resolveUploadFilePath(complaint.cancellation_proof_url));
 
     // Record administrative / user audit trail
     await recordAudit(req, 'CITIZEN_DELETE_COMPLAINT', `Citizen deleted complaint ${complaintCode} (ID: ${complaintId}) permanently.`);
@@ -1918,23 +2543,38 @@ const handleDeleteComplaint = async (req, res) => {
 app.delete('/api/citizen/complaints/:id', authenticateToken, requireRole('CITIZEN', 'SUPER_ADMIN'), handleDeleteComplaint);
 app.delete('/api/complaints/:id', authenticateToken, requireRole('CITIZEN', 'SUPER_ADMIN'), handleDeleteComplaint);
 
-// Citizen: Request Cancellation of Assigned / In-Progress Complaints
-app.post('/api/citizen/complaints/:id/cancel-request', authenticateToken, requireRole('CITIZEN', 'SUPER_ADMIN'), async (req, res) => {
+// Citizen: Cancel Complaint with Reason & Valid Proof Upload
+app.post('/api/citizen/complaints/:id/cancel-request', authenticateToken, requireRole('CITIZEN', 'SUPER_ADMIN'), upload.single('proof'), validateImageFile, async (req, res) => {
   try {
     const identifier = req.params.id;
-    const { reason } = req.body || {};
+    const { reason, notes } = req.body || {};
     const complaint = await dbGet('SELECT * FROM complaints WHERE id = ? OR complaint_code = ?', [identifier, identifier]);
     if (!complaint) return res.status(404).json({ error: 'Complaint not found' });
 
     if (complaint.citizen_id !== req.user.id && req.user.role !== 'SUPER_ADMIN') {
-      return res.status(403).json({ error: 'Forbidden: You can only request cancellation for your own complaints.' });
+      return res.status(403).json({ error: 'Forbidden: You can only cancel your own complaints.' });
     }
 
-    const cancelReason = reason && reason.trim() ? reason.trim() : 'Submitted by mistake / resolution no longer required.';
-    
+    if (complaint.status === 'Resolved') {
+      return res.status(400).json({ error: 'Cannot cancel an issue that has already been verified and resolved.' });
+    }
+
+    const cancelReason = (reason || notes || 'Submitted by mistake / resolution no longer required.').trim();
+    const cancellationProofUrl = req.file ? `/uploads/${req.file.filename}` : null;
+    const nowIso = new Date().toISOString();
+
+    await dbRun(`
+      UPDATE complaints 
+      SET status = 'Cancelled',
+          cancellation_reason = ?,
+          cancellation_proof_url = COALESCE(?, cancellation_proof_url),
+          updated_at = ?
+      WHERE id = ?
+    `, [cancelReason, cancellationProofUrl, nowIso, complaint.id]);
+
     await dbRun(
-      'INSERT INTO complaint_timeline (complaint_id, action, notes, created_at) VALUES (?, ?, ?, ?)',
-      [complaint.id, 'CANCELLATION_REQUESTED', `Citizen requested cancellation: ${cancelReason}`, new Date().toISOString()]
+      'INSERT INTO complaint_timeline (complaint_id, status, action, actor_id, actor_name, actor_role, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [complaint.id, 'Cancelled', 'COMPLAINT_CANCELLED', req.user.id, req.user.name, req.user.role, `Citizen cancelled complaint: ${cancelReason}${cancellationProofUrl ? ' (Valid proof attached)' : ''}`, nowIso]
     );
 
     if (complaint.department_id) {
@@ -1942,7 +2582,7 @@ app.post('/api/citizen/complaints/:id/cancel-request', authenticateToken, requir
       for (const a of admins) {
         await dbRun(
           'INSERT INTO notifications (user_id, complaint_id, title, message, type, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-          [a.id, complaint.id, `Cancellation Requested (${complaint.complaint_code})`, `Citizen requested cancellation for complaint ${complaint.complaint_code}: ${cancelReason}`, 'ALERT', new Date().toISOString()]
+          [a.id, complaint.id, `Complaint Cancelled (${complaint.complaint_code})`, `Citizen cancelled complaint ${complaint.complaint_code}. Reason: ${cancelReason}`, 'ALERT', nowIso]
         );
       }
     }
@@ -1950,15 +2590,17 @@ app.post('/api/citizen/complaints/:id/cancel-request', authenticateToken, requir
     if (complaint.assigned_worker_id) {
       await dbRun(
         'INSERT INTO notifications (user_id, complaint_id, title, message, type, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [complaint.assigned_worker_id, complaint.id, `Cancellation Requested (${complaint.complaint_code})`, `Citizen requested cancellation for assigned complaint ${complaint.complaint_code}: ${cancelReason}`, 'ALERT', new Date().toISOString()]
+        [complaint.assigned_worker_id, complaint.id, `Task Cancelled (${complaint.complaint_code})`, `Citizen cancelled complaint ${complaint.complaint_code}. Reason: ${cancelReason}. Assignment cleared.`, 'ALERT', nowIso]
       );
     }
 
-    await recordAudit(req, 'CITIZEN_CANCEL_REQUEST', `Citizen requested cancellation for complaint ${complaint.complaint_code}: ${cancelReason}`);
+    await recordAudit(req, 'CITIZEN_CANCEL_COMPLAINT', `Citizen cancelled complaint ${complaint.complaint_code}: ${cancelReason}`);
 
     res.json({
       success: true,
-      message: `Cancellation request for complaint ${complaint.complaint_code} has been submitted to the department supervisor.`
+      message: `Complaint ${complaint.complaint_code} was successfully cancelled with valid proof.`,
+      status: 'Cancelled',
+      cancellation_proof_url: cancellationProofUrl
     });
   } catch (err) {
     return sendServerError(res, err);
@@ -2372,14 +3014,18 @@ app.get('/api/complaints/:id', authenticateToken, async (req, res) => {
     `, [complaint.id]);
 
     const now = new Date();
-    const isOverdueNow = complaint.deadline && new Date(complaint.deadline) < now && !['Resolved', 'Rejected', 'Cancelled'].includes(complaint.status);
+    const isOverdueNow = complaint.deadline && new Date(complaint.deadline) < now && !['Resolved', 'Rejected', 'Cancelled', 'Blocked'].includes(complaint.status);
     let overdueDurationMinutes = 0;
     if (isOverdueNow && complaint.deadline) {
       overdueDurationMinutes = Math.max(0, Math.floor((now - new Date(complaint.deadline)) / 60000));
     }
 
+    const photoUrls = parseComplaintPhotoUrls(complaint);
+
     res.json({
       ...complaint,
+      photo_urls: photoUrls,
+      photo_url: photoUrls[0] || complaint.photo_url || null,
       is_overdue: isOverdueNow ? 1 : complaint.is_overdue,
       overdue_minutes: overdueDurationMinutes,
       formatted_submitted: formatToIST(complaint.created_at),
@@ -2456,7 +3102,7 @@ app.get('/api/admin/complaints', authenticateToken, requireRole('DEPT_ADMIN', 'S
 
     if (overdue_only === 'true') {
       const nowIso = new Date().toISOString();
-      query += " AND c.deadline IS NOT NULL AND c.deadline < ? AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled')";
+      query += " AND c.deadline IS NOT NULL AND c.deadline < ? AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked')";
       params.push(nowIso);
     }
 
@@ -2493,13 +3139,16 @@ app.get('/api/admin/complaints', authenticateToken, requireRole('DEPT_ADMIN', 'S
 
     const now = new Date();
     const enriched = rows.map(r => {
-      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled'].includes(r.status);
+      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled', 'Blocked'].includes(r.status);
       let overdueMinutes = 0;
       if (isOverdueNow && r.deadline) {
         overdueMinutes = Math.max(0, Math.floor((now - new Date(r.deadline)) / 60000));
       }
+      const photoUrls = parseComplaintPhotoUrls(r);
       return {
         ...r,
+        photo_urls: photoUrls,
+        photo_url: photoUrls[0] || r.photo_url || null,
         is_overdue: isOverdueNow ? 1 : r.is_overdue,
         overdue_minutes: overdueMinutes,
         formatted_submitted: formatToIST(r.created_at),
@@ -3065,9 +3714,12 @@ app.get('/api/worker/tasks', authenticateToken, requireRole('WORKER'), async (re
 
     const now = new Date();
     const enriched = tasks.map(t => {
-      const isOverdueNow = t.deadline && new Date(t.deadline) < now && !['Resolved', 'Rejected', 'Cancelled'].includes(t.status);
+      const isOverdueNow = t.deadline && new Date(t.deadline) < now && !['Resolved', 'Rejected', 'Cancelled', 'Blocked'].includes(t.status);
+      const photoUrls = parseComplaintPhotoUrls(t);
       return {
         ...t,
+        photo_urls: photoUrls,
+        photo_url: photoUrls[0] || t.photo_url || null,
         is_overdue: isOverdueNow ? 1 : t.is_overdue,
         formatted_submitted: formatToIST(t.created_at),
         formatted_deadline: formatToIST(t.deadline)
@@ -3081,7 +3733,7 @@ app.get('/api/worker/tasks', authenticateToken, requireRole('WORKER'), async (re
 });
 
 // Worker: Update Task Progress State (Assigned -> In Progress -> Blocked)
-app.patch('/api/worker/tasks/:id/status', authenticateToken, requireRole('WORKER'), async (req, res) => {
+app.patch('/api/worker/tasks/:id/status', authenticateToken, requireRole('WORKER'), upload.single('proof'), validateImageFile, async (req, res) => {
   try {
     const { status, notes, blocked_reason } = req.body;
 
@@ -3103,39 +3755,57 @@ app.patch('/api/worker/tasks/:id/status', authenticateToken, requireRole('WORKER
       return res.status(400).json({ error: `Cannot change task status while ticket is '${task.status}'.` });
     }
 
+    const proofUrl = req.file ? `/uploads/${req.file.filename}` : null;
     const nowIso = new Date().toISOString();
     await dbRun(`
       UPDATE complaints 
       SET status = ?,
           worker_notes = COALESCE(?, worker_notes),
           blocked_reason = CASE WHEN ? = 'Blocked' THEN ? ELSE blocked_reason END,
+          proof_url = COALESCE(?, proof_url),
+          is_overdue = CASE WHEN ? = 'Blocked' THEN 0 ELSE is_overdue END,
           updated_at = ?
       WHERE id = ?
-    `, [status, notes, status, blocked_reason, nowIso, task.id]);
+    `, [status, notes, status, blocked_reason, proofUrl, status, nowIso, task.id]);
 
     await dbRun(`
-      INSERT INTO complaint_timeline (complaint_id, status, action, actor_id, actor_name, actor_role, notes)
-      VALUES (?, ?, ?, ?, ?, 'WORKER', ?)
+      INSERT INTO complaint_timeline (complaint_id, status, action, actor_id, actor_name, actor_role, notes, created_at)
+      VALUES (?, ?, ?, ?, ?, 'WORKER', ?, ?)
     `, [
       task.id,
       status,
       status === 'Blocked' ? 'TASK_BLOCKED' : 'TASK_COMMENCED',
       req.user.id,
       req.user.name,
-      status === 'Blocked' ? `Blocked: ${blocked_reason || notes}` : `Commenced on-site repair. Notes: ${notes || 'Crew mobilized'}`
+      status === 'Blocked' ? `Blocked: ${blocked_reason || notes}${proofUrl ? ' (Evidence attached)' : ''}` : `Commenced on-site repair. Notes: ${notes || 'Crew mobilized'}`,
+      nowIso
     ]);
 
-    // If blocked, notify department admin immediately
-    if (status === 'Blocked' && task.department_id) {
-      const deptAdmins = await dbAll("SELECT id FROM users WHERE role = 'DEPT_ADMIN' AND department_id = ?", [task.department_id]);
-      for (const adm of deptAdmins) {
+    // If blocked, notify department admin and citizen immediately
+    if (status === 'Blocked') {
+      if (task.department_id) {
+        const deptAdmins = await dbAll("SELECT id FROM users WHERE role = 'DEPT_ADMIN' AND department_id = ?", [task.department_id]);
+        for (const adm of deptAdmins) {
+          await dbRun(`
+            INSERT INTO notifications (user_id, title, message, type, complaint_id, created_at)
+            VALUES (?, 'Crew Blocked on Site', ?, 'ALERT', ?, ?)
+          `, [
+            adm.id,
+            `Worker ${req.user.name} reported job ${task.complaint_code} BLOCKED. Reason: ${blocked_reason || notes}`,
+            task.id,
+            nowIso
+          ]);
+        }
+      }
+      if (task.citizen_id) {
         await dbRun(`
-          INSERT INTO notifications (user_id, title, message, type, complaint_id)
-          VALUES (?, 'Crew Blocked on Site', ?, 'ALERT', ?)
+          INSERT INTO notifications (user_id, title, message, type, complaint_id, created_at)
+          VALUES (?, 'Work Blocked / On Hold', ?, 'ALERT', ?, ?)
         `, [
-          adm.id,
-          `Worker ${req.user.name} reported job ${task.complaint_code} BLOCKED. Reason: ${blocked_reason || notes}`,
-          task.id
+          task.citizen_id,
+          `Work on complaint ${task.complaint_code} has been reported blocked by technician: ${blocked_reason || notes}`,
+          task.id,
+          nowIso
         ]);
       }
     }
@@ -3705,13 +4375,16 @@ app.get('/api/unified-admin/complaints', authenticateToken, requireRole('UNIFIED
 
     const now = new Date();
     const enriched = rows.map(r => {
-      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled'].includes(r.status);
+      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled', 'Blocked'].includes(r.status);
       let overdueMinutes = 0;
       if (isOverdueNow && r.deadline) {
         overdueMinutes = Math.max(0, Math.floor((now - new Date(r.deadline)) / 60000));
       }
+      const photoUrls = parseComplaintPhotoUrls(r);
       return {
         ...r,
+        photo_urls: photoUrls,
+        photo_url: photoUrls[0] || r.photo_url || null,
         is_overdue: isOverdueNow ? 1 : r.is_overdue,
         overdue_minutes: overdueMinutes,
         formatted_submitted: formatToIST(r.created_at),
@@ -4306,8 +4979,10 @@ app.get('/api/superadmin/overview', authenticateToken, requireRole('SUPER_ADMIN'
     const inProgress = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE status = 'In Progress' AND is_deleted_by_citizen = 0");
     const awaitingVerification = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE status = 'Awaiting Verification' AND is_deleted_by_citizen = 0");
     const resolved = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE status = 'Resolved' AND is_deleted_by_citizen = 0");
-    const highRisk = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE risk_level IN ('High', 'Severe') AND status != 'Resolved' AND is_deleted_by_citizen = 0");
-    const unassigned = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE assigned_worker_id IS NULL AND status NOT IN ('Resolved', 'Rejected', 'Cancelled') AND is_deleted_by_citizen = 0");
+    const blocked = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE status = 'Blocked' AND is_deleted_by_citizen = 0");
+    const cancelled = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE status = 'Cancelled' AND is_deleted_by_citizen = 0");
+    const highRisk = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE risk_level IN ('High', 'Severe') AND status NOT IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked') AND is_deleted_by_citizen = 0");
+    const unassigned = await dbGet("SELECT COUNT(*) AS count FROM complaints WHERE assigned_worker_id IS NULL AND status NOT IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked') AND is_deleted_by_citizen = 0");
 
     // Real Overdue Calculation using server backend time
     const nowIso = new Date().toISOString();
@@ -4316,7 +4991,7 @@ app.get('/api/superadmin/overview', authenticateToken, requireRole('SUPER_ADMIN'
       FROM complaints 
       WHERE deadline IS NOT NULL 
         AND deadline < ? 
-        AND status NOT IN ('Resolved', 'Rejected', 'Cancelled')
+        AND status NOT IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked')
         AND is_deleted_by_citizen = 0
     `, [nowIso]);
 
@@ -4332,9 +5007,10 @@ app.get('/api/superadmin/overview', authenticateToken, requireRole('SUPER_ADMIN'
              COUNT(c.id) AS total_issues,
              COUNT(CASE WHEN c.status IN ('Submitted', 'Under Review') THEN 1 END) AS pending,
              COUNT(CASE WHEN c.status IN ('Assigned', 'In Progress', 'Awaiting Verification') THEN 1 END) AS active,
+             COUNT(CASE WHEN c.status = 'Blocked' THEN 1 END) AS blocked,
              COUNT(CASE WHEN c.status = 'Resolved' THEN 1 END) AS resolved,
-             COUNT(CASE WHEN c.deadline IS NOT NULL AND c.deadline < ? AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled') THEN 1 END) AS overdue,
-             COUNT(CASE WHEN c.deadline IS NOT NULL AND c.deadline >= ? AND c.deadline <= datetime(?, '+24 hours') AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled') THEN 1 END) AS approaching_sla
+             COUNT(CASE WHEN c.deadline IS NOT NULL AND c.deadline < ? AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked') THEN 1 END) AS overdue,
+             COUNT(CASE WHEN c.deadline IS NOT NULL AND c.deadline >= ? AND c.deadline <= datetime(?, '+24 hours') AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked') THEN 1 END) AS approaching_sla
       FROM departments d
       LEFT JOIN complaints c ON c.department_id = d.id AND c.is_deleted_by_citizen = 0
       WHERE d.status = 'ACTIVE'
@@ -4360,10 +5036,12 @@ app.get('/api/superadmin/overview', authenticateToken, requireRole('SUPER_ADMIN'
     res.json({
       metrics: {
         total_complaints: totalCount,
-        open_complaints: (totalCount - resolvedTotal),
+        open_complaints: (totalCount - resolvedTotal - (cancelled.count || 0)),
         pending_complaints: pendingTotal,
         active_complaints: activeTotal,
         solved_complaints: resolvedTotal,
+        blocked: blocked.count,
+        cancelled: cancelled.count,
         resolution_rate: resolutionRate,
         submitted: submitted.count,
         under_review: underReview.count,
@@ -4446,10 +5124,10 @@ app.get('/api/superadmin/complaints', authenticateToken, requireRole('SUPER_ADMI
 
     const nowIso = new Date().toISOString();
     if (overdue_only === 'true' || overdue_status === 'overdue') {
-      query += " AND c.deadline IS NOT NULL AND c.deadline < ? AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled')";
+      query += " AND c.deadline IS NOT NULL AND c.deadline < ? AND c.status NOT IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked')";
       params.push(nowIso);
     } else if (overdue_status === 'on_schedule') {
-      query += " AND (c.deadline IS NULL OR c.deadline >= ? OR c.status IN ('Resolved', 'Rejected', 'Cancelled'))";
+      query += " AND (c.deadline IS NULL OR c.deadline >= ? OR c.status IN ('Resolved', 'Rejected', 'Cancelled', 'Blocked'))";
       params.push(nowIso);
     }
 
@@ -4484,13 +5162,16 @@ app.get('/api/superadmin/complaints', authenticateToken, requireRole('SUPER_ADMI
 
     const now = new Date();
     const enriched = rows.map(r => {
-      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled'].includes(r.status);
+      const isOverdueNow = r.deadline && new Date(r.deadline) < now && !['Resolved', 'Rejected', 'Cancelled', 'Blocked'].includes(r.status);
       let overdueMinutes = 0;
       if (isOverdueNow && r.deadline) {
         overdueMinutes = Math.max(0, Math.floor((now - new Date(r.deadline)) / 60000));
       }
+      const photoUrls = parseComplaintPhotoUrls(r);
       return {
         ...r,
+        photo_urls: photoUrls,
+        photo_url: photoUrls[0] || r.photo_url || null,
         is_overdue: isOverdueNow ? 1 : r.is_overdue,
         overdue_minutes: overdueMinutes,
         formatted_submitted: formatToIST(r.created_at),

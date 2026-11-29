@@ -97,47 +97,70 @@ export default function Navbar() {
           </nav>
 
           {/* Right Action / Profile Area */}
-          <div className="hidden md:flex items-center gap-2 lg:gap-3 flex-shrink-0">
+          <div className="hidden md:flex items-center gap-3 lg:gap-4 flex-shrink-0">
             {isAuthenticated ? (
-              <div className="flex items-center gap-2 lg:gap-3">
-                <div className="text-right max-w-[130px] lg:max-w-[200px]">
-                  <div 
-                    className="text-xs lg:text-sm font-bold text-maintext truncate flex items-center justify-end gap-1" 
-                    title={user?.name}
-                  >
+              <div className="flex items-center gap-3 lg:gap-4">
+                <Link
+                  to={getDashboardPath(user?.role)}
+                  className="text-right hover:opacity-90 transition-opacity flex flex-col items-end group"
+                  title={`${user?.name} (${user?.role})`}
+                >
+                  <div className="text-xs lg:text-sm font-bold text-maintext group-hover:text-civicblue transition-colors flex items-center justify-end gap-1 whitespace-nowrap">
                     <span>{user?.name || 'User'}</span>
-                    <span className="text-slate-400 text-xs">⌵</span>
                   </div>
                   <div className="mt-0.5 flex justify-end">
                     {getRoleBadge(user?.role)}
                   </div>
-                </div>
-                <Link
-                  id="navbar-dashboard-btn"
-                  to={getDashboardPath(user?.role)}
-                  className="inline-flex items-center justify-center h-8 lg:h-9 px-2.5 lg:px-3.5 text-xs lg:text-sm font-semibold rounded-lg bg-civicblue hover:bg-brightblue text-white shadow-xs transition-colors whitespace-nowrap"
-                >
-                  Dashboard
                 </Link>
                 <button
                   id="navbar-logout-btn"
                   onClick={handleLogout}
-                  className="inline-flex items-center justify-center h-8 lg:h-9 px-2.5 lg:px-3 text-xs lg:text-sm font-medium rounded-lg text-rose-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center justify-center h-8 lg:h-9 px-3 lg:px-4 text-xs lg:text-sm font-medium rounded-lg text-rose-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
                 >
                   Logout
                 </button>
               </div>
             ) : (
-              /* A Smarter City Starts With You - Exact Match with Reference Image */
-              <div className="flex items-center gap-3 bg-skyblue/70 px-4 py-2 rounded-full border border-blue-100 shadow-sm">
-                <div className="w-8 h-8 rounded-full bg-civicblue flex items-center justify-center text-white shadow-xs">
+              <div className="flex items-center gap-2.5">
+                {/* A Smarter City Starts With You - Clickable badge leading to login portals */}
+                <Link
+                  to="/#login"
+                  onClick={(e) => {
+                    if (location.pathname === '/') {
+                      e.preventDefault();
+                      document.getElementById('login')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                  }}
+                  className="hidden xl:flex items-center gap-3 bg-skyblue/70 hover:bg-blue-100/70 px-4 py-2 rounded-full border border-blue-100 shadow-sm transition-colors cursor-pointer group"
+                  title="Click to view all role login portals"
+                >
+                  <div className="w-8 h-8 rounded-full bg-civicblue flex items-center justify-center text-white shadow-xs group-hover:scale-105 transition-transform">
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                    </svg>
+                  </div>
+                  <div className="text-xs font-semibold text-deepnavy leading-tight text-left">
+                    A Smarter City<br /><span className="text-civicblue font-normal">Starts With You</span>
+                  </div>
+                </Link>
+
+                {/* Primary Login Button on Main Page Header */}
+                <Link
+                  id="navbar-login-btn"
+                  to="/#login"
+                  onClick={(e) => {
+                    if (location.pathname === '/') {
+                      e.preventDefault();
+                      document.getElementById('login')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-2 h-10 px-5 text-sm font-bold rounded-xl bg-gradient-to-r from-civicblue to-brightblue hover:from-blue-700 hover:to-blue-600 text-white shadow-md hover:shadow-lg hover:-translate-y-0.5 transition-all cursor-pointer whitespace-nowrap"
+                >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 16l-4-4m0 0l4-4m-4 4h14m-5 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h7a3 3 0 013 3v1" />
                   </svg>
-                </div>
-                <div className="text-xs font-semibold text-deepnavy leading-tight">
-                  A Smarter City<br /><span className="text-civicblue font-normal">Starts With You</span>
-                </div>
+                  <span>Login</span>
+                </Link>
               </div>
             )}
           </div>
@@ -204,40 +227,52 @@ export default function Navbar() {
           <div className="pt-3 border-t border-gray-100">
             {isAuthenticated ? (
               <div className="space-y-2">
-                <div className="flex items-center justify-between px-3">
-                  <span className="font-semibold text-sm">{user?.name}</span>
-                  {getRoleBadge(user?.role)}
-                </div>
                 <Link
                   to={getDashboardPath(user?.role)}
                   onClick={() => setMobileMenuOpen(false)}
-                  className="block w-full text-center py-2.5 bg-civicblue text-white rounded-lg font-semibold text-sm"
+                  className="flex items-center justify-between px-3 py-2 hover:bg-gray-50 rounded-lg"
                 >
-                  Go to Dashboard
+                  <span className="font-semibold text-sm text-deepnavy">{user?.name}</span>
+                  {getRoleBadge(user?.role)}
                 </Link>
                 <button
                   onClick={handleLogout}
-                  className="block w-full text-center py-2 text-red-600 bg-red-50 rounded-lg text-sm font-medium"
+                  className="block w-full text-center py-2 text-rose-600 bg-rose-50 rounded-lg text-sm font-medium cursor-pointer"
                 >
                   Logout
                 </button>
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <Link
-                  to="/login/citizen"
-                  onClick={() => setMobileMenuOpen(false)}
-                  className="block w-full text-center py-2.5 bg-tealaccent text-white rounded-lg font-semibold text-sm shadow-sm"
+                  to="/#login"
+                  onClick={(e) => {
+                    setMobileMenuOpen(false);
+                    if (location.pathname === '/') {
+                      e.preventDefault();
+                      document.getElementById('login')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                  }}
+                  className="block w-full text-center py-3 bg-gradient-to-r from-civicblue to-brightblue text-white rounded-xl font-bold text-sm shadow-md"
                 >
-                  Citizen Login
+                  Login to Portals
                 </Link>
-                <Link
-                  to="/login/department-admin"
-                  onClick={() => setMobileMenuOpen(false)}
-                  className="block w-full text-center py-2.5 bg-civicblue text-white rounded-lg font-semibold text-sm shadow-sm"
-                >
-                  Department Admin Login
-                </Link>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <Link
+                    to="/login/citizen"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="text-center py-2 bg-emerald-50 text-tealaccent rounded-lg font-semibold text-xs border border-emerald-200"
+                  >
+                    Citizen Login
+                  </Link>
+                  <Link
+                    to="/login/department-admin"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="text-center py-2 bg-blue-50 text-civicblue rounded-lg font-semibold text-xs border border-blue-200"
+                  >
+                    Admin Login
+                  </Link>
+                </div>
               </div>
             )}
           </div>
