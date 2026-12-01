@@ -1,4 +1,5 @@
-let rawApiBase = (import.meta.env.VITE_API_URL || 'http://localhost:5000/api').trim().replace(/\/+$/, '');
+// Default to same-origin '/api' so Vercel rewrites (and Vite dev proxy / vercel dev) route seamlessly without hardcoded ports.
+let rawApiBase = (import.meta.env.VITE_API_URL || '/api').trim().replace(/\/+$/, '');
 if (!rawApiBase.endsWith('/api')) {
   rawApiBase = `${rawApiBase}/api`;
 }

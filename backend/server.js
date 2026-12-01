@@ -29,10 +29,11 @@ if (!JWT_SECRET || JWT_SECRET.length < 32 || KNOWN_INSECURE_SECRETS.has(JWT_SECR
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const isVercelRuntime = Boolean(process.env.VERCEL);
 
-// Proxy trust configuration (set TRUST_PROXY=1 when behind Nginx/Render/Cloudflare; false locally)
+// Proxy trust configuration (set TRUST_PROXY=1 when behind Nginx/Render/Vercel/Cloudflare; false locally)
 const parseTrustProxy = (rawVal) => {
-  if (!rawVal) return false;
+  if (!rawVal) return isVercelRuntime ? 1 : false;
   const val = String(rawVal).trim().toLowerCase();
   if (val === 'false' || val === '0' || val === '') return false;
   if (val === 'true') return true;
@@ -47,22 +48,29 @@ app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' }
 }));
 
-// Restricted CORS whitelist driven explicitly by environment variable CLIENT_ORIGIN
+// Restricted CORS whitelist driven explicitly by environment variable CLIENT_ORIGIN & deployment host origins
 const defaultDevOrigins = ['http://localhost:3000', 'http://localhost:5173', 'http://127.0.0.1:3000', 'http://127.0.0.1:5173'];
+const vercelOrigins = [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL]
+  .filter(Boolean)
+  .map((host) => `https://${host.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`);
 const configuredOrigins = (process.env.CLIENT_ORIGIN || '')
   .split(',')
   .map((origin) => origin.trim().replace(/\/+$/, ''))
   .filter((origin) => origin && origin !== '*');
 
-const allowedOrigins = Array.from(new Set([...defaultDevOrigins, ...configuredOrigins]));
+const allowedOrigins = Array.from(new Set([...defaultDevOrigins, ...vercelOrigins, ...configuredOrigins]));
 
 app.use(cors({
   origin: (origin, callback) => {
     // Allow non-browser clients (no Origin header) cleanly
     if (!origin) return callback(null, true);
     const normalizedOrigin = origin.trim().replace(/\/+$/, '');
-    // Allow explicitly configured origins, local dev servers, or any HTTPS *.onrender.com domain
-    if (allowedOrigins.includes(normalizedOrigin) || (normalizedOrigin.endsWith('.onrender.com') && normalizedOrigin.startsWith('https://'))) {
+    // Allow explicitly configured origins, local dev servers, or HTTPS *.onrender.com / *.vercel.app domains
+    if (
+      allowedOrigins.includes(normalizedOrigin) ||
+      (normalizedOrigin.startsWith('https://') &&
+        (normalizedOrigin.endsWith('.onrender.com') || normalizedOrigin.endsWith('.vercel.app')))
+    ) {
       return callback(null, true);
     }
     const corsError = new Error('Origin not allowed by CORS policy');
@@ -73,6 +81,27 @@ app.use(cors({
 }));
 
 app.use(express.json({ limit: '1mb' }));
+
+// Ensure SQLite schema & seed data are initialized before handling API requests (serverless safe)
+let dbInitPromise = null;
+const ensureDbInitialized = () => {
+  if (!dbInitPromise) {
+    dbInitPromise = initDatabase().catch((err) => {
+      dbInitPromise = null;
+      throw err;
+    });
+  }
+  return dbInitPromise;
+};
+
+app.use('/api', async (req, res, next) => {
+  try {
+    await ensureDbInitialized();
+    return next();
+  } catch (err) {
+    return sendServerError(res, err, 'DB_INIT');
+  }
+});
 
 // Authentication & Recovery Rate Limiters
 const createAuthLimiter = (windowMs, max, errorMessage) => rateLimit({
@@ -118,10 +147,12 @@ const sendServerError = (res, err, context = 'API') => {
   return res.status(500).json({ error: 'An internal server error occurred. Please try again later.' });
 };
 
-// Ensure uploads directory exists
+// Ensure uploads directory exists (use /tmp/uploads on read-only Vercel serverless filesystem)
+const bundledUploadDir = path.join(__dirname, 'uploads');
+const defaultUploadDir = isVercelRuntime ? path.join('/tmp', 'uploads') : bundledUploadDir;
 const configuredUploadDir = process.env.UPLOAD_DIR && process.env.UPLOAD_DIR.trim()
   ? process.env.UPLOAD_DIR.trim()
-  : path.join(__dirname, 'uploads');
+  : defaultUploadDir;
 
 const uploadDir = path.isAbsolute(configuredUploadDir)
   ? configuredUploadDir
@@ -130,11 +161,15 @@ const resolvedUploadRoot = path.resolve(uploadDir);
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
-app.use('/uploads', (req, res, next) => {
+const uploadsSecurityHeaders = (req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'none'; script-src 'none'");
   next();
-}, express.static(uploadDir, { dotfiles: 'deny', index: false }));
+};
+app.use('/uploads', uploadsSecurityHeaders, express.static(uploadDir, { dotfiles: 'deny', index: false }));
+if (uploadDir !== bundledUploadDir && fs.existsSync(bundledUploadDir)) {
+  app.use('/uploads', uploadsSecurityHeaders, express.static(bundledUploadDir, { dotfiles: 'deny', index: false }));
+}
 
 const ALLOWED_IMAGE_MIME_TO_EXT = {
   'image/jpeg': '.jpg',
@@ -261,13 +296,13 @@ const upload = multer({
   fileFilter
 });
 
-// Database Initialization (SQLite with enforced Foreign Keys)
-// Database Initialization (SQLite with enforced Foreign Keys)
-const configuredDbFile = process.env.DATABASE_FILE ? process.env.DATABASE_FILE.trim() : 'civicfix.db';
+// Database Initialization (SQLite with enforced Foreign Keys; uses /tmp on read-only Vercel serverless filesystem)
+const defaultDbFile = isVercelRuntime ? path.join('/tmp', 'civicfix.db') : 'civicfix.db';
+const configuredDbFile = process.env.DATABASE_FILE ? process.env.DATABASE_FILE.trim() : defaultDbFile;
 
 const dbPath = path.isAbsolute(configuredDbFile)
     ? configuredDbFile
-    : path.join(__dirname, configuredDbFile);
+    : (isVercelRuntime ? path.join('/tmp', configuredDbFile) : path.join(__dirname, configuredDbFile));
 
 // Create the database directory if it does not exist
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -928,8 +963,10 @@ const evaluateOverdueComplaints = async () => {
   }
 };
 
-// Check every 30 seconds
-setInterval(evaluateOverdueComplaints, 30000);
+// Check every 30 seconds in long-running server processes (skip background interval on serverless runtimes)
+if (!isVercelRuntime) {
+  setInterval(evaluateOverdueComplaints, 30000);
+}
 
 // --- Security Constants & Shared Validation Helpers ---
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '12h';
@@ -1886,207 +1923,214 @@ const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
   return R * c;
 };
 
+// Shared helper for multi-source street lookup (used by both /api/location/streets and /api/location/search)
+const findStreetsForQuery = async ({ streetQuery = '', city = '', district = '', state = 'Tamil Nadu' }) => {
+  const cleanStreet = String(streetQuery).trim();
+  if (!cleanStreet || cleanStreet.length < 2) {
+    return [];
+  }
+
+  const cleanDistrict = String(district).replace(/ district$/i, '').trim();
+  const cleanCity = String(city).replace(/ City$/i, '').trim();
+
+  // Determine district center coordinate for strict spatial filtering
+  let center = DISTRICT_CENTERS[cleanDistrict] || null;
+  if (!center && cleanDistrict) {
+    const matchKey = Object.keys(DISTRICT_CENTERS).find(k => k.toLowerCase() === cleanDistrict.toLowerCase());
+    if (matchKey) center = DISTRICT_CENTERS[matchKey];
+  }
+
+  // Dynamic center lookup if not in pre-mapped dictionary
+  if (!center && cleanDistrict) {
+    try {
+      const dUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent([cleanDistrict, state, 'India'].filter(Boolean).join(' '))}&limit=1`;
+      const dRes = await fetch(dUrl, { signal: AbortSignal.timeout(2000) });
+      if (dRes.ok) {
+        const dData = await dRes.json();
+        const first = dData.features?.[0];
+        if (first && first.geometry?.coordinates) {
+          center = {
+            lat: first.geometry.coordinates[1],
+            lon: first.geometry.coordinates[0],
+            radiusKm: 55
+          };
+        }
+      }
+    } catch (e) {}
+  }
+
+  if (!center) {
+    center = { lat: 9.9252, lon: 78.1198, radiusKm: 60 };
+  }
+
+  const results = [];
+  const seen = new Set();
+
+  function addStreetResult(item) {
+    const key = (item.name || item.street || '').toLowerCase().trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    results.push(item);
+  }
+
+  const allDistrictsInState = DISTRICTS_MAP[state] || DISTRICTS_MAP['Tamil Nadu'] || [];
+
+  // Helper: detect if a string mentions a conflicting district
+  function hasConflictingDistrict(text) {
+    if (!text || !cleanDistrict) return false;
+    const t = text.toLowerCase();
+    const targetDistLower = cleanDistrict.toLowerCase();
+    if (t.includes(targetDistLower)) return false;
+
+    for (const otherD of allDistrictsInState) {
+      const otherDLower = otherD.toLowerCase();
+      if (otherDLower === targetDistLower) continue;
+      if (t.includes(otherDLower)) {
+        return true; // Conflicting district detected!
+      }
+    }
+    return false;
+  }
+
+  // 1. Query Google Maps / Search Live Suggestions for real-world streets in this City
+  const googleQueries = [
+    `${cleanStreet} street ${cleanCity || cleanDistrict}`,
+    `${cleanStreet} nagar ${cleanCity || cleanDistrict}`,
+    `${cleanStreet} road ${cleanCity || cleanDistrict}`,
+    `${cleanStreet} ${cleanCity || cleanDistrict}`
+  ];
+
+  await Promise.all(googleQueries.map(async (gq) => {
+    try {
+      const gUrl = `https://suggestqueries.google.com/complete/search?client=chrome&q=${encodeURIComponent(gq)}`;
+      const gRes = await fetch(gUrl, { signal: AbortSignal.timeout(2500) });
+      if (gRes.ok) {
+        const gData = await gRes.json();
+        const suggestions = gData[1] || [];
+        for (const s of suggestions) {
+          if (hasConflictingDistrict(s)) continue;
+          if (/food|hospital|pincode|pin code|contact|number|photo|vs|timing|zone|review|news/i.test(s)) continue;
+
+          // Remove trailing city/district if repeated
+          let cleanedName = s.replace(new RegExp(`\\s*(?:in\\s*)?${cleanCity || cleanDistrict}\\s*.*$`, 'i'), '').trim();
+          if (cleanedName.length >= 2) {
+            const formatted = cleanedName.replace(/\b\w/g, c => c.toUpperCase());
+            const fullAddress = `${formatted}, ${cleanCity ? cleanCity + ', ' : ''}${cleanDistrict}, ${state}, India`;
+            addStreetResult({
+              name: formatted,
+              street: formatted,
+              city: cleanCity || cleanDistrict,
+              district: cleanDistrict,
+              state,
+              display_name: fullAddress,
+              lat: center.lat,
+              lon: center.lon,
+              latitude: center.lat,
+              longitude: center.lon,
+              source: 'google_maps',
+              type: 'street'
+            });
+          }
+        }
+      }
+    } catch (e) {}
+  }));
+
+  // 2. Query Photon Engine with spatial biasing and strict distance radius
+  try {
+    const pQueries = [
+      cleanStreet,
+      [cleanStreet, cleanCity].filter(Boolean).join(' '),
+      [cleanStreet, cleanDistrict].filter(Boolean).join(' ')
+    ];
+
+    for (const pq of pQueries) {
+      if (!pq) continue;
+      try {
+        const pUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(pq)}&lat=${center.lat}&lon=${center.lon}&limit=12`;
+        const pRes = await fetch(pUrl, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(2500) });
+        if (pRes.ok) {
+          const data = await pRes.json();
+          for (const f of (data.features || [])) {
+            const p = f.properties || {};
+            const coords = f.geometry?.coordinates || [];
+            const name = p.name || p.street || '';
+            if (!name) continue;
+
+            const lat = coords[1];
+            const lon = coords[0];
+            if (!lat || !lon) continue;
+
+            // Strict Spatial Radius Filter
+            if (center && calculateDistanceKm(center.lat, center.lon, lat, lon) > center.radiusKm) {
+              continue;
+            }
+
+            // Strict Conflicting District Rejection
+            if (hasConflictingDistrict(p.county || '') || hasConflictingDistrict(p.city || '')) {
+              continue;
+            }
+
+            const rCity = p.city || p.town || p.village || cleanCity || cleanDistrict;
+            const rDistrict = (p.county || p.district || cleanDistrict).replace(/ district$/i, '');
+            const fullAddress = [name, p.street && p.street !== name ? p.street : null, rCity, rDistrict, state, p.country || 'India']
+              .filter(Boolean)
+              .join(', ');
+
+            addStreetResult({
+              name,
+              street: p.street || name,
+              city: rCity,
+              district: rDistrict,
+              state,
+              display_name: fullAddress,
+              lat,
+              lon,
+              latitude: lat,
+              longitude: lon,
+              source: 'osm',
+              type: p.osm_value || p.type || 'street'
+            });
+          }
+        }
+      } catch (err) {}
+      if (results.length >= 12) break;
+    }
+  } catch (e) {}
+
+  // 3. Exact user-typed street in this city (guarantees ANY street user wants is available and selectable)
+  if (cleanStreet && cleanStreet.length >= 2) {
+    const formattedUserStreet = cleanStreet.replace(/\b\w/g, c => c.toUpperCase());
+    const fullAddress = `${formattedUserStreet}, ${cleanCity ? cleanCity + ', ' : ''}${cleanDistrict}, ${state}, India`;
+    addStreetResult({
+      name: formattedUserStreet,
+      street: formattedUserStreet,
+      city: cleanCity || cleanDistrict,
+      district: cleanDistrict,
+      state,
+      display_name: fullAddress,
+      lat: center.lat,
+      lon: center.lon,
+      latitude: center.lat,
+      longitude: center.lon,
+      source: 'city_direct',
+      type: 'street'
+    });
+  }
+
+  return results.slice(0, 20);
+};
+
 // 4. Get Streets & Localities (Multi-source street engine: Google Suggest + Photon + Nominatim strictly scoped to City & District)
 app.get('/api/location/streets', authenticateToken, async (req, res) => {
   try {
-    const streetQuery = String(req.query.street || req.query.q || '').trim();
-    const city = String(req.query.city || '').trim();
-    const district = String(req.query.district || '').trim();
-    const state = String(req.query.state || 'Tamil Nadu').trim();
-
-    if (!streetQuery || streetQuery.length < 2) {
-      return res.json([]);
-    }
-
-    const cleanDistrict = district.replace(/ district$/i, '').trim();
-    const cleanCity = city.replace(/ City$/i, '').trim();
-
-    // Determine district center coordinate for strict spatial filtering
-    let center = DISTRICT_CENTERS[cleanDistrict] || null;
-    if (!center && cleanDistrict) {
-      const matchKey = Object.keys(DISTRICT_CENTERS).find(k => k.toLowerCase() === cleanDistrict.toLowerCase());
-      if (matchKey) center = DISTRICT_CENTERS[matchKey];
-    }
-
-    // Dynamic center lookup if not in pre-mapped dictionary
-    if (!center && cleanDistrict) {
-      try {
-        const dUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent([cleanDistrict, state, 'India'].filter(Boolean).join(' '))}&limit=1`;
-        const dRes = await fetch(dUrl, { signal: AbortSignal.timeout(2000) });
-        if (dRes.ok) {
-          const dData = await dRes.json();
-          const first = dData.features?.[0];
-          if (first && first.geometry?.coordinates) {
-            center = {
-              lat: first.geometry.coordinates[1],
-              lon: first.geometry.coordinates[0],
-              radiusKm: 55
-            };
-          }
-        }
-      } catch (e) {}
-    }
-
-    if (!center) {
-      center = { lat: 9.9252, lon: 78.1198, radiusKm: 60 };
-    }
-
-    const results = [];
-    const seen = new Set();
-
-    function addStreetResult(item) {
-      const key = (item.name || item.street || '').toLowerCase().trim();
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      results.push(item);
-    }
-
-    const allDistrictsInState = DISTRICTS_MAP[state] || DISTRICTS_MAP['Tamil Nadu'] || [];
-
-    // Helper: detect if a string mentions a conflicting district
-    function hasConflictingDistrict(text) {
-      if (!text || !cleanDistrict) return false;
-      const t = text.toLowerCase();
-      const targetDistLower = cleanDistrict.toLowerCase();
-      if (t.includes(targetDistLower)) return false;
-
-      for (const otherD of allDistrictsInState) {
-        const otherDLower = otherD.toLowerCase();
-        if (otherDLower === targetDistLower) continue;
-        if (t.includes(otherDLower)) {
-          return true; // Conflicting district detected!
-        }
-      }
-      return false;
-    }
-
-    // 1. Query Google Maps / Search Live Suggestions for real-world streets in this City
-    const googleQueries = [
-      `${streetQuery} street ${cleanCity || cleanDistrict}`,
-      `${streetQuery} nagar ${cleanCity || cleanDistrict}`,
-      `${streetQuery} road ${cleanCity || cleanDistrict}`,
-      `${streetQuery} ${cleanCity || cleanDistrict}`
-    ];
-
-    await Promise.all(googleQueries.map(async (gq) => {
-      try {
-        const gUrl = `https://suggestqueries.google.com/complete/search?client=chrome&q=${encodeURIComponent(gq)}`;
-        const gRes = await fetch(gUrl, { signal: AbortSignal.timeout(2500) });
-        if (gRes.ok) {
-          const gData = await gRes.json();
-          const suggestions = gData[1] || [];
-          for (const s of suggestions) {
-            if (hasConflictingDistrict(s)) continue;
-            if (/food|hospital|pincode|pin code|contact|number|photo|vs|timing|zone|review|news/i.test(s)) continue;
-
-            // Remove trailing city/district if repeated
-            let cleanedName = s.replace(new RegExp(`\\s*(?:in\\s*)?${cleanCity || cleanDistrict}\\s*.*$`, 'i'), '').trim();
-            if (cleanedName.length >= 2) {
-              const formatted = cleanedName.replace(/\b\w/g, c => c.toUpperCase());
-              const fullAddress = `${formatted}, ${cleanCity ? cleanCity + ', ' : ''}${cleanDistrict}, ${state}, India`;
-              addStreetResult({
-                name: formatted,
-                street: formatted,
-                city: cleanCity || cleanDistrict,
-                district: cleanDistrict,
-                state,
-                display_name: fullAddress,
-                lat: center.lat,
-                lon: center.lon,
-                latitude: center.lat,
-                longitude: center.lon,
-                source: 'google_maps',
-                type: 'street'
-              });
-            }
-          }
-        }
-      } catch (e) {}
-    }));
-
-    // 2. Query Photon Engine with spatial biasing and strict distance radius
-    try {
-      const pQueries = [
-        streetQuery,
-        [streetQuery, cleanCity].filter(Boolean).join(' '),
-        [streetQuery, cleanDistrict].filter(Boolean).join(' ')
-      ];
-
-      for (const pq of pQueries) {
-        if (!pq) continue;
-        try {
-          const pUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(pq)}&lat=${center.lat}&lon=${center.lon}&limit=12`;
-          const pRes = await fetch(pUrl, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(2500) });
-          if (pRes.ok) {
-            const data = await pRes.json();
-            for (const f of (data.features || [])) {
-              const p = f.properties || {};
-              const coords = f.geometry?.coordinates || [];
-              const name = p.name || p.street || '';
-              if (!name) continue;
-
-              const lat = coords[1];
-              const lon = coords[0];
-              if (!lat || !lon) continue;
-
-              // Strict Spatial Radius Filter
-              if (center && calculateDistanceKm(center.lat, center.lon, lat, lon) > center.radiusKm) {
-                continue;
-              }
-
-              // Strict Conflicting District Rejection
-              if (hasConflictingDistrict(p.county || '') || hasConflictingDistrict(p.city || '')) {
-                continue;
-              }
-
-              const rCity = p.city || p.town || p.village || cleanCity || cleanDistrict;
-              const rDistrict = (p.county || p.district || cleanDistrict).replace(/ district$/i, '');
-              const fullAddress = [name, p.street && p.street !== name ? p.street : null, rCity, rDistrict, state, p.country || 'India']
-                .filter(Boolean)
-                .join(', ');
-
-              addStreetResult({
-                name,
-                street: p.street || name,
-                city: rCity,
-                district: rDistrict,
-                state,
-                display_name: fullAddress,
-                lat,
-                lon,
-                latitude: lat,
-                longitude: lon,
-                source: 'osm',
-                type: p.osm_value || p.type || 'street'
-              });
-            }
-          }
-        } catch (err) {}
-        if (results.length >= 12) break;
-      }
-    } catch (e) {}
-
-    // 3. Exact user-typed street in this city (guarantees ANY street user wants is available and selectable)
-    if (streetQuery && streetQuery.length >= 2) {
-      const formattedUserStreet = streetQuery.replace(/\b\w/g, c => c.toUpperCase());
-      const fullAddress = `${formattedUserStreet}, ${cleanCity ? cleanCity + ', ' : ''}${cleanDistrict}, ${state}, India`;
-      addStreetResult({
-        name: formattedUserStreet,
-        street: formattedUserStreet,
-        city: cleanCity || cleanDistrict,
-        district: cleanDistrict,
-        state,
-        display_name: fullAddress,
-        lat: center.lat,
-        lon: center.lon,
-        latitude: center.lat,
-        longitude: center.lon,
-        source: 'city_direct',
-        type: 'street'
-      });
-    }
-
-    res.json(results.slice(0, 20));
+    const list = await findStreetsForQuery({
+      streetQuery: req.query.street || req.query.q || '',
+      city: req.query.city || '',
+      district: req.query.district || '',
+      state: req.query.state || 'Tamil Nadu'
+    });
+    res.json(list);
   } catch (err) {
     return sendServerError(res, err, 'LOCATION_STREETS');
   }
@@ -2097,14 +2141,8 @@ app.get('/api/location/search', authenticateToken, async (req, res) => {
   try {
     const query = String(req.query.q || '').trim();
     if (!query || query.length < 2) return res.json([]);
-    const response = await fetch(`http://localhost:${PORT}/api/location/streets?street=${encodeURIComponent(query)}`, {
-      headers: { Authorization: req.headers.authorization }
-    });
-    if (response.ok) {
-      const list = await response.json();
-      return res.json(list);
-    }
-    return res.json([]);
+    const list = await findStreetsForQuery({ streetQuery: query });
+    return res.json(list);
   } catch (err) {
     return res.json([]);
   }
@@ -5973,14 +6011,23 @@ app.use((err, req, res, next) => {
   return res.status(500).json({ error: 'An internal server error occurred. Please try again later.' });
 });
 
-initDatabase()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`CivicFix Enterprise Backend running on http://localhost:${PORT}`);
-      console.log(`Server Time (IST): ${formatToIST(new Date().toISOString())}`);
+if (!isVercelRuntime && require.main === module) {
+  ensureDbInitialized()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`CivicFix Enterprise Backend running on http://localhost:${PORT}`);
+        console.log(`Server Time (IST): ${formatToIST(new Date().toISOString())}`);
+      });
+    })
+    .catch((err) => {
+      console.error('[FATAL] Failed to initialize CivicFix database:', err.message || err);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
+} else {
+  // Trigger initialization on cold start when loaded as a Vercel/Express module
+  ensureDbInitialized().catch((err) => {
     console.error('[FATAL] Failed to initialize CivicFix database:', err.message || err);
-    process.exit(1);
   });
+}
+
+module.exports = app;
