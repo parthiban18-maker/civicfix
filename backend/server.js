@@ -11,6 +11,8 @@ const fs = require('fs');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
+const { createClient: createLibsqlClient } = require('@libsql/client');
 
 // Validate required JWT signing secret at startup (no hardcoded fallback)
 const JWT_SECRET = process.env.JWT_SECRET ? process.env.JWT_SECRET.trim() : '';
@@ -141,7 +143,15 @@ const logServerError = (req, err, context = 'API') => {
 
 const sendServerError = (res, err, context = 'API') => {
   logServerError(res.req, err, context);
-  if (err && err.code === 'SQLITE_CONSTRAINT') {
+  const errMsg = String(err?.message || '');
+  if (
+    err &&
+    (err.code === 'SQLITE_CONSTRAINT' ||
+      String(err.code || '').startsWith('SQLITE_CONSTRAINT') ||
+      errMsg.includes('SQLITE_CONSTRAINT') ||
+      errMsg.includes('UNIQUE constraint') ||
+      errMsg.includes('FOREIGN KEY constraint'))
+  ) {
     return res.status(409).json({ error: 'Operation conflicts with an existing record or relational constraint.' });
   }
   return res.status(500).json({ error: 'An internal server error occurred. Please try again later.' });
@@ -170,6 +180,22 @@ app.use('/uploads', uploadsSecurityHeaders, express.static(uploadDir, { dotfiles
 if (uploadDir !== bundledUploadDir && fs.existsSync(bundledUploadDir)) {
   app.use('/uploads', uploadsSecurityHeaders, express.static(bundledUploadDir, { dotfiles: 'deny', index: false }));
 }
+app.get('/uploads/:filename', uploadsSecurityHeaders, async (req, res, next) => {
+  try {
+    const filename = String(req.params.filename || '').trim();
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename) || filename.includes('..')) {
+      return res.status(400).end();
+    }
+    await ensureDbInitialized();
+    const fileRow = await dbGet('SELECT mime_type, data FROM uploaded_files WHERE filename = ?', [filename]);
+    if (!fileRow || !fileRow.data) return next();
+    res.setHeader('Content-Type', fileRow.mime_type || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.send(Buffer.from(fileRow.data));
+  } catch (err) {
+    return next();
+  }
+});
 
 const ALLOWED_IMAGE_MIME_TO_EXT = {
   'image/jpeg': '.jpg',
@@ -242,7 +268,7 @@ const hasValidImageSignature = (filePath, mimetype) => {
   }
 };
 
-const validateImageFile = (req, res, next) => {
+const validateImageFile = async (req, res, next) => {
   const allFiles = [];
   if (req.file) allFiles.push(req.file);
   if (req.files) {
@@ -266,6 +292,23 @@ const validateImageFile = (req, res, next) => {
       return res.status(400).json({ error: 'Uploaded photo failed image integrity validation. Only genuine JPEG, PNG, WebP, or GIF images are allowed.' });
     }
   }
+
+  // Persist verified image bytes into DB when using remote Turso/libSQL or serverless /tmp storage
+  if (useLibsql || isVercelRuntime) {
+    try {
+      await ensureDbInitialized();
+      for (const f of allFiles) {
+        const bytes = fs.readFileSync(f.path);
+        await dbRun(
+          'INSERT OR REPLACE INTO uploaded_files (filename, mime_type, data, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)',
+          [f.filename, String(f.mimetype || 'image/jpeg').toLowerCase(), bytes]
+        );
+      }
+    } catch (persistErr) {
+      console.warn('[UPLOAD] DB image persistence warning:', persistErr.message);
+    }
+  }
+
   return next();
 };
 
@@ -296,53 +339,114 @@ const upload = multer({
   fileFilter
 });
 
-// Database Initialization (SQLite with enforced Foreign Keys; uses /tmp on read-only Vercel serverless filesystem)
-const defaultDbFile = isVercelRuntime ? path.join('/tmp', 'civicfix.db') : 'civicfix.db';
-const configuredDbFile = process.env.DATABASE_FILE ? process.env.DATABASE_FILE.trim() : defaultDbFile;
+// Database Initialization (Turso/libSQL when configured; otherwise SQLite with enforced Foreign Keys)
+const tursoUrl = (process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || '').trim();
+const tursoAuthToken = (process.env.TURSO_AUTH_TOKEN || process.env.LIBSQL_AUTH_TOKEN || '').trim();
+const useLibsql = Boolean(tursoUrl);
+const txStorage = new AsyncLocalStorage();
+const sanitizeDbParams = (params = []) => (Array.isArray(params) ? params : []).map((v) => (v === undefined ? null : v));
 
-const dbPath = path.isAbsolute(configuredDbFile)
-    ? configuredDbFile
-    : (isVercelRuntime ? path.join('/tmp', configuredDbFile) : path.join(__dirname, configuredDbFile));
+let db = null;
+let libsqlClient = null;
 
-// Create the database directory if it does not exist
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-
-const db = new sqlite3.Database(dbPath);
-db.serialize(() => {
-  db.run('PRAGMA foreign_keys = ON;', (fkErr) => {
-    if (fkErr) {
-      console.error('[FATAL] Failed to enable SQLite foreign_keys enforcement:', fkErr.message);
-      process.exit(1);
-    }
+if (useLibsql) {
+  libsqlClient = createLibsqlClient({
+    url: tursoUrl,
+    authToken: tursoAuthToken || undefined
   });
-});
+} else {
+  const defaultDbFile = isVercelRuntime ? path.join('/tmp', 'civicfix.db') : 'civicfix.db';
+  const configuredDbFile = process.env.DATABASE_FILE ? process.env.DATABASE_FILE.trim() : defaultDbFile;
 
-// Helper for Promisified DB queries
-const dbRun = (sql, params = []) => {
+  const dbPath = path.isAbsolute(configuredDbFile)
+      ? configuredDbFile
+      : (isVercelRuntime ? path.join('/tmp', configuredDbFile) : path.join(__dirname, configuredDbFile));
+
+  // Create the database directory if it does not exist
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
+  db = new sqlite3.Database(dbPath);
+  db.serialize(() => {
+    db.run('PRAGMA foreign_keys = ON;', (fkErr) => {
+      if (fkErr) {
+        console.error('[FATAL] Failed to enable SQLite foreign_keys enforcement:', fkErr.message);
+        process.exit(1);
+      }
+    });
+  });
+}
+
+// Helper for Promisified DB queries (transparently supports both SQLite3 and Turso libSQL)
+const dbRun = async (sql, params = []) => {
+  const args = sanitizeDbParams(params);
+  if (useLibsql) {
+    const executor = txStorage.getStore() || libsqlClient;
+    const res = await executor.execute({ sql, args });
+    return {
+      lastID: res.lastInsertRowid !== undefined && res.lastInsertRowid !== null ? Number(res.lastInsertRowid) : undefined,
+      changes: res.rowsAffected ?? 0
+    };
+  }
   return new Promise((resolve, reject) => {
-    db.run(sql, params, function (err) {
+    db.run(sql, args, function (err) {
       if (err) reject(err);
       else resolve(this);
     });
   });
 };
 
-const dbGet = (sql, params = []) => {
+const dbGet = async (sql, params = []) => {
+  const args = sanitizeDbParams(params);
+  if (useLibsql) {
+    const executor = txStorage.getStore() || libsqlClient;
+    const res = await executor.execute({ sql, args });
+    return res.rows && res.rows[0] ? { ...res.rows[0] } : undefined;
+  }
   return new Promise((resolve, reject) => {
-    db.get(sql, params, (err, row) => {
+    db.get(sql, args, (err, row) => {
       if (err) reject(err);
       else resolve(row);
     });
   });
 };
 
-const dbAll = (sql, params = []) => {
+const dbAll = async (sql, params = []) => {
+  const args = sanitizeDbParams(params);
+  if (useLibsql) {
+    const executor = txStorage.getStore() || libsqlClient;
+    const res = await executor.execute({ sql, args });
+    return (res.rows || []).map((row) => ({ ...row }));
+  }
   return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
+    db.all(sql, args, (err, rows) => {
       if (err) reject(err);
       else resolve(rows);
     });
   });
+};
+
+// Atomic Transaction Helper (uses libSQL interactive transaction or SQLite BEGIN IMMEDIATE)
+const runInTransaction = async (fn) => {
+  if (useLibsql) {
+    const tx = await libsqlClient.transaction('write');
+    try {
+      const result = await txStorage.run(tx, fn);
+      await tx.commit();
+      return result;
+    } catch (txErr) {
+      try { await tx.rollback(); } catch {}
+      throw txErr;
+    }
+  }
+  await dbRun('BEGIN IMMEDIATE');
+  try {
+    const result = await fn();
+    await dbRun('COMMIT');
+    return result;
+  } catch (txErr) {
+    try { await dbRun('ROLLBACK'); } catch {}
+    throw txErr;
+  }
 };
 
 // Safe Schema Migration Helper
@@ -366,10 +470,23 @@ const initDatabase = async () => {
   try {
     // Verify foreign_keys enforcement on this application connection
     await dbRun('PRAGMA foreign_keys = ON');
-    const fkStatus = await dbGet('PRAGMA foreign_keys');
-    if (!fkStatus || fkStatus.foreign_keys !== 1) {
-      throw new Error('SQLite PRAGMA foreign_keys could not be enabled');
+    if (!useLibsql) {
+      const fkStatus = await dbGet('PRAGMA foreign_keys');
+      if (!fkStatus || fkStatus.foreign_keys !== 1) {
+        throw new Error('SQLite PRAGMA foreign_keys could not be enabled');
+      }
     }
+
+    // Fast-path skip if schema & default accounts were already bootstrapped (critical for fast serverless cold starts)
+    try {
+      const bootRow = await dbGet("SELECT value FROM system_settings WHERE key = 'bootstrap_v2_complete'");
+      if (bootRow && bootRow.value === '1') {
+        const sampleStaff = await dbGet("SELECT id FROM users WHERE email = 'worker.fac05@civicfix.com'");
+        if (sampleStaff) {
+          return;
+        }
+      }
+    } catch {}
 
     // 1. Departments table
     await dbRun(`CREATE TABLE IF NOT EXISTS departments (
@@ -745,6 +862,16 @@ const initDatabase = async () => {
       )
     `);
 
+    // 12. Uploaded Files BLOB Storage (for serverless/cloud deployments where local disk is ephemeral)
+    await dbRun(`
+      CREATE TABLE IF NOT EXISTS uploaded_files (
+        filename TEXT PRIMARY KEY,
+        mime_type TEXT NOT NULL,
+        data BLOB NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
     // Seed/Update all 10 Municipal Departments
     const municipalDepts = [
       {
@@ -899,6 +1026,114 @@ const initDatabase = async () => {
     }
 
     console.log('Departments and categories synchronized.');
+
+    // Seed default platform accounts idempotently if missing (Citizens, 10 Dept Admins, 50 Workers, Unified Admin, Super Admin)
+    const defaultAccounts = [
+      { name: 'Super Administrator', email: 'superadmin@civicfix.com', phone: '+91 99999 00001', role: 'SUPER_ADMIN', dept: null, skills: null, code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Vikramaditya Roy (Chief Operations Admin)', email: 'unifiedadmin@civicfix.com', phone: '+91 94440 88776', role: 'UNIFIED_ADMIN', dept: null, skills: 'Citywide Logistics, Multi-Department Workforce Allocation, SLA Escalation, Cross-Department Routing', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Priya Sharma (Citizen)', email: 'citizen@civicfix.com', phone: '+91 98765 43210', role: 'CITIZEN', dept: null, skills: null, code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      // 10 Department Admins
+      { name: 'Rajesh Varma (Roads Dept Admin)', email: 'admin@civicfix.com', phone: '+91 98450 11223', role: 'DEPT_ADMIN', dept: 1, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Sunita Rao (Water Supply Admin)', email: 'admin.water@civicfix.com', phone: '+91 98450 22334', role: 'DEPT_ADMIN', dept: 2, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Vikram Seth (Sanitation Admin)', email: 'admin.sanitation@civicfix.com', phone: '+91 98450 33445', role: 'DEPT_ADMIN', dept: 3, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Manoj Das (Electrical & Lighting Admin)', email: 'admin.lighting@civicfix.com', phone: '+91 98450 44556', role: 'DEPT_ADMIN', dept: 4, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'T. Anandan (Drainage & Sewerage Admin)', email: 'admin.drainage@civicfix.com', phone: '+91 98450 55667', role: 'DEPT_ADMIN', dept: 5, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Sonia Mehra (Parks & Horticulture Admin)', email: 'admin.parks@civicfix.com', phone: '+91 98450 66778', role: 'DEPT_ADMIN', dept: 6, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'R. K. Sharma (Public Buildings Admin)', email: 'admin.buildings@civicfix.com', phone: '+91 98450 77889', role: 'DEPT_ADMIN', dept: 7, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Dr. Ananya Sen (Public Health Admin)', email: 'admin.health@civicfix.com', phone: '+91 98450 88990', role: 'DEPT_ADMIN', dept: 8, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'K. Ramanathan (Traffic Safety Admin)', email: 'admin.traffic@civicfix.com', phone: '+91 98450 99001', role: 'DEPT_ADMIN', dept: 9, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Deepak Patel (Community Infrastructure Admin)', email: 'admin.facilities@civicfix.com', phone: '+91 98450 10102', role: 'DEPT_ADMIN', dept: 10, skills: 'Departmental Operations, Crew Scheduling, Quality Signoff', code: null, age: null, duty: 'AVAILABLE', setup: 0 },
+      // Primary 10 Field Workers
+      { name: 'Arun Kumar (Senior Field Technician)', email: 'worker@civicfix.com', phone: '+91 97890 55441', role: 'WORKER', dept: 1, skills: 'Asphalt Patching, Heavy Equipment, Road Leveling', code: 'RDS-W01', age: 38, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Gopal Krishna (Water Supply Technician)', email: 'worker.water@civicfix.com', phone: '+91 95678 90123', role: 'WORKER', dept: 2, skills: 'Pipeline Welding, Valve Replacement, Leak Detection', code: 'WAT-W01', age: 41, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Kavita Nair (Sanitation Lead)', email: 'worker.sanitation@civicfix.com', phone: '+91 93456 78901', role: 'WORKER', dept: 3, skills: 'Waste Clearance, Compactor Operation, Disinfection', code: 'SAN-W01', age: 34, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Suresh Raina (Electrical Crew)', email: 'worker.electric@civicfix.com', phone: '+91 91234 56780', role: 'WORKER', dept: 4, skills: 'High Voltage Wiring, LED Fixture Replacement, Pole Maintenance', code: 'ELE-W01', age: 36, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Mohan Lal (Drainage Specialist)', email: 'worker.drainage@civicfix.com', phone: '+91 94567 89012', role: 'WORKER', dept: 5, skills: 'Sewer Desilting, Suction Machine Operation, Manhole Replacement', code: 'DRN-W01', age: 45, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Ravi Shastri (Horticulture Specialist)', email: 'worker.parks@civicfix.com', phone: '+91 96789 01234', role: 'WORKER', dept: 6, skills: 'Tree Trimming, Landscaping, Turf Maintenance', code: 'PRK-W01', age: 39, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Amitabh Joshi (Civil Infrastructure Crew)', email: 'worker.buildings@civicfix.com', phone: '+91 97890 12345', role: 'WORKER', dept: 7, skills: 'Masonry, Plastering, Structural Maintenance', code: 'BLD-W01', age: 42, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Dr. Preeti Verma (Vector Control Field Officer)', email: 'worker.health@civicfix.com', phone: '+91 98901 23456', role: 'WORKER', dept: 8, skills: 'Larvicide Spraying, Fogging, Water Sampling', code: 'HLT-W01', age: 37, duty: 'AVAILABLE', setup: 0 },
+      { name: 'S. Sundaram (Traffic Signals Specialist)', email: 'worker.traffic@civicfix.com', phone: '+91 99012 34567', role: 'WORKER', dept: 9, skills: 'Traffic Controller Programming, Signage Installation', code: 'TRF-W01', age: 43, duty: 'AVAILABLE', setup: 0 },
+      { name: 'Naresh Goyal (Facilities Maintenance Lead)', email: 'worker.facilities@civicfix.com', phone: '+91 90123 45678', role: 'WORKER', dept: 10, skills: 'Public Amenities Repair, Roofing, Plumbing', code: 'FAC-W01', age: 46, duty: 'AVAILABLE', setup: 0 },
+      // Additional 40 Setup-Profile Field Workers (4 per department)
+      { code: 'RDS-W02', name: 'Vikram Singh (Setup Profile)', age: 32, email: 'worker.rds02@civicfix.com', phone: '+91 98451 10002', role: 'WORKER', dept: 1, skills: 'Bituminous Paving, Curb Laying & Sidewalk Restoration', duty: 'AVAILABLE', setup: 1 },
+      { code: 'RDS-W03', name: 'Karthik Raja (Setup Profile)', age: 41, email: 'worker.rds03@civicfix.com', phone: '+91 98451 10003', role: 'WORKER', dept: 1, skills: 'Heavy Machinery, Road Milling & Compaction Operations', duty: 'AVAILABLE', setup: 1 },
+      { code: 'RDS-W04', name: 'Manoj Pandian (Setup Profile)', age: 29, email: 'worker.rds04@civicfix.com', phone: '+91 98451 10004', role: 'WORKER', dept: 1, skills: 'Pot-Hole Rapid Patching, Traffic Cone & Barricade Safety', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'RDS-W05', name: 'Dinesh Babu (Setup Profile)', age: 36, email: 'worker.rds05@civicfix.com', phone: '+91 98451 10005', role: 'WORKER', dept: 1, skills: 'Thermal Asphalt Laser Profiling & Quality Testing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'WAT-W02', name: 'Senthil Nathan (Setup Profile)', age: 35, email: 'worker.wat02@civicfix.com', phone: '+91 98452 20002', role: 'WORKER', dept: 2, skills: 'High-Pressure Main Leak Repair & Sluice Valve Overhauls', duty: 'AVAILABLE', setup: 1 },
+      { code: 'WAT-W03', name: 'Balaji Govind (Setup Profile)', age: 30, email: 'worker.wat03@civicfix.com', phone: '+91 98452 20003', role: 'WORKER', dept: 2, skills: 'Acoustic Pipe Leak Detection & Underground Sonar Tracing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'WAT-W04', name: 'Murugan Shanmugam (Setup Profile)', age: 44, email: 'worker.wat04@civicfix.com', phone: '+91 98452 20004', role: 'WORKER', dept: 2, skills: 'Overhead Reservoir Float Valves & Municipal Booster Pumps', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'WAT-W05', name: 'Praveen Kumar (Setup Profile)', age: 28, email: 'worker.wat05@civicfix.com', phone: '+91 98452 20005', role: 'WORKER', dept: 2, skills: 'Chlorination Level Sampling & Water Quality Meter Testing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'SAN-W02', name: 'Ganesh Moorthy (Setup Profile)', age: 37, email: 'worker.san02@civicfix.com', phone: '+91 98453 30002', role: 'WORKER', dept: 3, skills: 'Hydraulic Garbage Compactor Truck & Bin Loading Operations', duty: 'AVAILABLE', setup: 1 },
+      { code: 'SAN-W03', name: 'Anand Natarajan (Setup Profile)', age: 33, email: 'worker.san03@civicfix.com', phone: '+91 98453 30003', role: 'WORKER', dept: 3, skills: 'Illegal Dumping Site Clearance & Soil Bio-Remediation', duty: 'AVAILABLE', setup: 1 },
+      { code: 'SAN-W04', name: 'Lakshmi Narayanan (Setup Profile)', age: 42, email: 'worker.san04@civicfix.com', phone: '+91 98453 30004', role: 'WORKER', dept: 3, skills: 'Mechanical Street Sweeper Vehicle & Debris Removal', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'SAN-W05', name: 'Sanjay Pillai (Setup Profile)', age: 27, email: 'worker.san05@civicfix.com', phone: '+91 98453 30005', role: 'WORKER', dept: 3, skills: 'Commercial Market Organic Waste Segregation & Disinfection', duty: 'AVAILABLE', setup: 1 },
+      { code: 'ELE-W02', name: 'Ajith Kumar (Setup Profile)', age: 31, email: 'worker.ele02@civicfix.com', phone: '+91 98454 40002', role: 'WORKER', dept: 4, skills: 'Smart LED Luminaire Telemetry & Underground Cable Fault Finding', duty: 'AVAILABLE', setup: 1 },
+      { code: 'ELE-W03', name: 'Deepak Chawla (Setup Profile)', age: 45, email: 'worker.ele03@civicfix.com', phone: '+91 98454 40003', role: 'WORKER', dept: 4, skills: 'High-Tension Power Utility Lines & Transformer Step-Down Hubs', duty: 'AVAILABLE', setup: 1 },
+      { code: 'ELE-W04', name: 'Kishore Iyer (Setup Profile)', age: 29, email: 'worker.ele04@civicfix.com', phone: '+91 98454 40004', role: 'WORKER', dept: 4, skills: 'Streetlight Timer Relays, Photo-Sensors & Circuit Breakers', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'ELE-W05', name: 'Venkatesh Prasad (Setup Profile)', age: 38, email: 'worker.ele05@civicfix.com', phone: '+91 98454 40005', role: 'WORKER', dept: 4, skills: 'Hydraulic Cherry-Picker Boom Lift & Mast Lighting Safety', duty: 'AVAILABLE', setup: 1 },
+      { code: 'DRN-W02', name: 'Rajendran Selvam (Setup Profile)', age: 39, email: 'worker.drn02@civicfix.com', phone: '+91 98455 50002', role: 'WORKER', dept: 5, skills: 'High-Volume Stormwater Sump Pumping & Desilting Operations', duty: 'AVAILABLE', setup: 1 },
+      { code: 'DRN-W03', name: 'Saravanan Velu (Setup Profile)', age: 34, email: 'worker.drn03@civicfix.com', phone: '+91 98455 50003', role: 'WORKER', dept: 5, skills: 'Reinforced Concrete Manhole Ring & Heavy Cover Installation', duty: 'AVAILABLE', setup: 1 },
+      { code: 'DRN-W04', name: 'Harishankar Pandey (Setup Profile)', age: 47, email: 'worker.drn04@civicfix.com', phone: '+91 98455 50004', role: 'WORKER', dept: 5, skills: 'CCTV Pipeline Crawler Robotics & Sewer Obstruction Cleansing', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'DRN-W05', name: 'Vijay Raghavan (Setup Profile)', age: 29, email: 'worker.drn05@civicfix.com', phone: '+91 98455 50005', role: 'WORKER', dept: 5, skills: 'Monsoon Sluice Gate Automation & Culvert Silt Extraction', duty: 'AVAILABLE', setup: 1 },
+      { code: 'PRK-W02', name: 'Manikandan Raju (Setup Profile)', age: 33, email: 'worker.prk02@civicfix.com', phone: '+91 98456 60002', role: 'WORKER', dept: 6, skills: 'Chainsaw Arborist & Emergency Fallen Timber Clearing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'PRK-W03', name: 'Sundar Pichaimuthu (Setup Profile)', age: 42, email: 'worker.prk03@civicfix.com', phone: '+91 98456 60003', role: 'WORKER', dept: 6, skills: 'Children Playground Swings, Slides & Metal Gym Repair', duty: 'AVAILABLE', setup: 1 },
+      { code: 'PRK-W04', name: 'Ramesh Kannan (Setup Profile)', age: 26, email: 'worker.prk04@civicfix.com', phone: '+91 98456 60004', role: 'WORKER', dept: 6, skills: 'Drip Irrigation Systems, Lawn Aeration & Shrub Pruning', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'PRK-W05', name: 'Ashok Chakravarthy (Setup Profile)', age: 37, email: 'worker.prk05@civicfix.com', phone: '+91 98456 60005', role: 'WORKER', dept: 6, skills: 'Urban Micro-Forestry, Botanical Landscaping & Fence Mending', duty: 'AVAILABLE', setup: 1 },
+      { code: 'BLD-W02', name: 'Selvaraj Thangam (Setup Profile)', age: 36, email: 'worker.bld02@civicfix.com', phone: '+91 98457 70002', role: 'WORKER', dept: 7, skills: 'Reinforced Structural Cracking Restoration & Waterproofing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'BLD-W03', name: 'Naveen Chandran (Setup Profile)', age: 31, email: 'worker.bld03@civicfix.com', phone: '+91 98457 70003', role: 'WORKER', dept: 7, skills: 'Municipal Dispensary Plumbing, Tiling & Public Restroom Fixtures', duty: 'AVAILABLE', setup: 1 },
+      { code: 'BLD-W04', name: 'Baskar Srinivasan (Setup Profile)', age: 48, email: 'worker.bld04@civicfix.com', phone: '+91 98457 70004', role: 'WORKER', dept: 7, skills: 'Carpentry, Civic Hall Door Locks, Window Glazing & Roof Flashing', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'BLD-W05', name: 'Girish Bhatt (Setup Profile)', age: 28, email: 'worker.bld05@civicfix.com', phone: '+91 98457 70005', role: 'WORKER', dept: 7, skills: 'Anti-Corrosive Industrial Painting & Weatherproof Sealing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'HLT-W02', name: 'Dr. Sanjay Deshmukh (Setup Profile)', age: 40, email: 'worker.hlt02@civicfix.com', phone: '+91 98458 80002', role: 'WORKER', dept: 8, skills: 'Thermal Fogging Machine Operation & Vector Abatement Protocols', duty: 'AVAILABLE', setup: 1 },
+      { code: 'HLT-W03', name: 'Meenakshi Sundari (Setup Profile)', age: 32, email: 'worker.hlt03@civicfix.com', phone: '+91 98458 80003', role: 'WORKER', dept: 8, skills: 'Stagnant Water Larvicidal Treatment & Larva Dip Testing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'HLT-W04', name: 'Pradeep Kulshrestha (Setup Profile)', age: 45, email: 'worker.hlt04@civicfix.com', phone: '+91 98458 80004', role: 'WORKER', dept: 8, skills: 'Epidemic Source Elimination & Neighborhood Disinfection Spraying', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'HLT-W05', name: 'Anitha Radhakrishnan (Setup Profile)', age: 29, email: 'worker.hlt05@civicfix.com', phone: '+91 98458 80005', role: 'WORKER', dept: 8, skills: 'Public Health Sanitation Auditing & Open Water Reservoir Testing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'TRF-W02', name: 'Vigneshwaran Chettiar (Setup Profile)', age: 35, email: 'worker.trf02@civicfix.com', phone: '+91 98459 90002', role: 'WORKER', dept: 9, skills: 'Microprocessor Traffic Signal Timing & Loop Sensor Replacement', duty: 'AVAILABLE', setup: 1 },
+      { code: 'TRF-W03', name: 'Senthilkumar Paulraj (Setup Profile)', age: 38, email: 'worker.trf03@civicfix.com', phone: '+91 98459 90003', role: 'WORKER', dept: 9, skills: 'High-Visibility Thermoplastic Road Striping & Zebra Crossings', duty: 'AVAILABLE', setup: 1 },
+      { code: 'TRF-W04', name: 'Imran Farooq (Setup Profile)', age: 31, email: 'worker.trf04@civicfix.com', phone: '+91 98459 90004', role: 'WORKER', dept: 9, skills: 'Steel Crash Barrier & Median Traffic Divider Re-alignment', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'TRF-W05', name: 'Kailash Chand (Setup Profile)', age: 46, email: 'worker.trf05@civicfix.com', phone: '+91 98459 90005', role: 'WORKER', dept: 9, skills: 'Retro-Reflective Cautionary Road Signage & Speed Hump Installation', duty: 'AVAILABLE', setup: 1 },
+      { code: 'FAC-W02', name: 'Govindaraj Murthi (Setup Profile)', age: 38, email: 'worker.fac02@civicfix.com', phone: '+91 98460 00002', role: 'WORKER', dept: 10, skills: 'Bus Shelter Polycarbonate Roofing & Steel Truss Reinforcement', duty: 'AVAILABLE', setup: 1 },
+      { code: 'FAC-W03', name: 'Karthikeyan Venkat (Setup Profile)', age: 33, email: 'worker.fac03@civicfix.com', phone: '+91 98460 00003', role: 'WORKER', dept: 10, skills: 'Community Centre Electrical Switchgear & Ventilation Servicing', duty: 'AVAILABLE', setup: 1 },
+      { code: 'FAC-W04', name: 'Subramani Muthu (Setup Profile)', age: 50, email: 'worker.fac04@civicfix.com', phone: '+91 98460 00004', role: 'WORKER', dept: 10, skills: 'Public Toilet Water Cisterns, Urinal Sensors & Sewage Outlets', duty: 'OFF_DUTY', setup: 1 },
+      { code: 'FAC-W05', name: 'Akash Deep Sharma (Setup Profile)', age: 27, email: 'worker.fac05@civicfix.com', phone: '+91 98460 00005', role: 'WORKER', dept: 10, skills: 'Civic Auditorium Seating, Handicap Ramp Access & Railing Mending', duty: 'AVAILABLE', setup: 1 }
+    ];
+
+    const existingUsersRows = await dbAll('SELECT email, worker_code FROM users');
+    const existingEmails = new Set(existingUsersRows.map((u) => String(u.email || '').toLowerCase()));
+    const existingWorkerCodes = new Set(existingUsersRows.map((u) => u.worker_code).filter(Boolean));
+    const missingAccounts = defaultAccounts.filter(
+      (acc) => !existingEmails.has(acc.email.toLowerCase()) && (!acc.code || !existingWorkerCodes.has(acc.code))
+    );
+
+    if (missingAccounts.length > 0) {
+      const defaultPasswordHash = bcrypt.hashSync('password123', 10);
+      for (const acc of missingAccounts) {
+        await dbRun(`
+          INSERT OR IGNORE INTO users (
+            name, email, phone, password, role, department_id, status,
+            skills, worker_code, age, duty_status, max_capacity, is_initial_setup
+          ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, 3, ?)
+        `, [
+          acc.name,
+          acc.email,
+          acc.phone,
+          defaultPasswordHash,
+          acc.role,
+          acc.dept,
+          acc.skills,
+          acc.code,
+          acc.age,
+          acc.duty,
+          acc.setup
+        ]);
+      }
+      console.log(`Seeded ${missingAccounts.length} default CivicFix account(s).`);
+    }
+
+    await dbRun(`
+      INSERT INTO system_settings (key, value, description, updated_at)
+      VALUES ('bootstrap_v2_complete', '1', 'Schema and default accounts seeded', CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP
+    `);
   } catch (err) {
     console.error('Database initialization error:', err);
     throw err;
@@ -1075,8 +1310,7 @@ const createWorkerAccount = async ({ name, email, phone, password, departmentId,
 
   const hashedPassword = bcrypt.hashSync(password, 10);
 
-  await dbRun('BEGIN IMMEDIATE');
-  try {
+  return runInTransaction(async () => {
     const existingEmail = await dbGet('SELECT id FROM users WHERE email = ?', [cleanEmail]);
     if (existingEmail) {
       const err = new Error('Account with this email already exists');
@@ -1112,7 +1346,6 @@ const createWorkerAccount = async ({ name, email, phone, password, departmentId,
       parsedCap
     ]);
 
-    await dbRun('COMMIT');
     return {
       id: result.lastID,
       worker_code,
@@ -1121,10 +1354,7 @@ const createWorkerAccount = async ({ name, email, phone, password, departmentId,
       name: cleanName,
       email: cleanEmail
     };
-  } catch (txErr) {
-    await dbRun('ROLLBACK');
-    throw txErr;
-  }
+  });
 };
 
 // --- JWT Auth Middleware (DB-backed status & role refresh) ---
@@ -2256,8 +2486,7 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
     let complaintId;
 
     // Atomic sequential complaint_code generation + initial records
-    await dbRun('BEGIN IMMEDIATE');
-    try {
+    await runInTransaction(async () => {
       const maxRow = await dbGet(`
         SELECT COALESCE(MAX(CAST(SUBSTR(complaint_code, 4) AS INTEGER)), 1000) AS max_num
         FROM complaints
@@ -2344,12 +2573,7 @@ app.post(['/api/citizen/complaints', '/api/complaints'], authenticateToken, requ
           ]);
         }
       }
-
-      await dbRun('COMMIT');
-    } catch (txErr) {
-      await dbRun('ROLLBACK');
-      throw txErr;
-    }
+    });
 
     await recordAudit(req, 'COMPLAINT_SUBMITTED', `Citizen created complaint ${complaintCode} (${cleanCategory}) -> Dept: ${targetDeptId || 'UNMAPPED'}`);
 
@@ -2541,19 +2765,14 @@ const handleDeleteComplaint = async (req, res) => {
     const complaintCode = complaint.complaint_code;
 
     // Delete cascading records first inside atomic DB transaction, then remove files on disk
-    await dbRun('BEGIN IMMEDIATE');
-    try {
+    await runInTransaction(async () => {
       await dbRun('DELETE FROM worker_feedback WHERE complaint_id = ?', [complaintId]);
       await dbRun('DELETE FROM complaint_timeline WHERE complaint_id = ?', [complaintId]);
       await dbRun('DELETE FROM deadline_history WHERE complaint_id = ?', [complaintId]);
       await dbRun('DELETE FROM citizen_reviews WHERE complaint_id = ?', [complaintId]);
       await dbRun('DELETE FROM notifications WHERE complaint_id = ?', [complaintId]);
       await dbRun('DELETE FROM complaints WHERE id = ?', [complaintId]);
-      await dbRun('COMMIT');
-    } catch (txErr) {
-      await dbRun('ROLLBACK');
-      throw txErr;
-    }
+    });
 
     // If a worker was assigned, notify them so their active job queue is cleared
     if (complaint.assigned_worker_id) {
@@ -4845,8 +5064,7 @@ app.post('/api/unified-admin/assign', authenticateToken, requireRole('UNIFIED_AD
     }
 
     // Database Transaction to guarantee consistency
-    await dbRun('BEGIN TRANSACTION');
-    try {
+    await runInTransaction(async () => {
       await dbRun(`
         UPDATE complaints 
         SET assigned_worker_id = ?,
@@ -4881,12 +5099,7 @@ app.post('/api/unified-admin/assign', authenticateToken, requireRole('UNIFIED_AD
         complaint.id,
         nowIso
       ]);
-
-      await dbRun('COMMIT');
-    } catch (txErr) {
-      await dbRun('ROLLBACK');
-      throw txErr;
-    }
+    });
 
     // Record Audit Logs
     const auditAction = isCrossDept ? 'CROSS_DEPT_ASSIGN_WORKER' : (isReassignment ? 'REASSIGN_WORKER_UNIFIED' : 'ASSIGN_WORKER_UNIFIED');
@@ -5970,6 +6183,7 @@ app.get('/api/health', async (req, res) => {
       timestamp: new Date().toISOString(),
       server_time_ist: formatToIST(new Date().toISOString()),
       version: '2.0.0',
+      storage_mode: useLibsql ? 'turso_libsql' : (isVercelRuntime ? 'vercel_ephemeral_tmp' : 'local_sqlite'),
       foreign_keys_enabled: Boolean(fkRow && fkRow.foreign_keys === 1)
     });
   } catch (err) {
